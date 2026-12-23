@@ -1,4 +1,4 @@
-"""Pictures of the screen, sized for a model, that remember where each of their pixels came from."""
+"""Pictures of the screen, sized for a model. What their pixels stand for is in observe.py."""
 
 from __future__ import annotations
 
@@ -16,35 +16,30 @@ from wingsuit.win32 import Rect
 MAX_SIDE = 1568
 
 
-@dataclass
+@dataclass(frozen=True)
 class Picture:
     data: bytes  # JPEG
     size: tuple[int, int]
     rect: Rect  # what it shows, in screen pixels
-    hwnd: int = 0  # the window it is of, and where that window was
-    frame: Rect | None = None
-
-    def to_screen(self, x: float, y: float) -> tuple[int, int]:
-        sx = self.rect.x + (x + 0.5) * self.rect.w / self.size[0]
-        sy = self.rect.y + (y + 0.5) * self.rect.h / self.size[1]
-        if self.hwnd and self.frame:
-            now = win32.frame(self.hwnd)  # the window may have been moved since
-            sx, sy = sx + now.x - self.frame.x, sy + now.y - self.frame.y
-        return int(sx), int(sy)
 
 
 def grab(rect: Rect) -> Image.Image:
     return ImageGrab.grab(bbox=(rect.x, rect.y, rect.right, rect.bottom), all_screens=True).convert("RGB")
 
 
-def take(rect: Rect, hwnd: int = 0, max_side: int = MAX_SIDE, marks: Iterable[tuple[int, Rect]] = (),
-         hide: Iterable[Rect] = ()) -> Picture:
-    """*hide*: parts of the screen that are blacked out."""
+def take(rect: Rect, max_side: int = MAX_SIDE, marks: Iterable[tuple[int, Rect]] = (),
+         layers: Iterable[tuple[Rect, bool]] | None = None) -> Picture:
+    """*layers*: parts of the screen, back to front, and whether each may be seen. What is in none of them is black.
+    Without layers everything may be seen."""
     rect = rect.meet(win32.virtual_screen()) or rect
     image = grab(rect)
-    for part in hide:
-        if seen := part.meet(rect):
-            image.paste((0, 0, 0), (seen.x - rect.x, seen.y - rect.y, seen.right - rect.x, seen.bottom - rect.y))
+    if layers is not None:  # before anything is made smaller, which would mix a pixel with its neighbours
+        mask = Image.new("L", image.size, 0)
+        for part, shown in layers:
+            if seen := part.meet(rect):
+                mask.paste(255 if shown else 0,
+                           (seen.x - rect.x, seen.y - rect.y, seen.right - rect.x, seen.bottom - rect.y))
+        image = Image.composite(image, Image.new("RGB", image.size), mask)
     scale = min(1.0, max_side / max(image.size))
     if scale < 1:
         image = image.resize((round(image.width * scale), round(image.height * scale)), Image.Resampling.LANCZOS)
@@ -53,7 +48,7 @@ def take(rect: Rect, hwnd: int = 0, max_side: int = MAX_SIDE, marks: Iterable[tu
         draw_marks(image, rect, scale, marks)
     out = io.BytesIO()
     image.save(out, "JPEG", quality=84)
-    return Picture(out.getvalue(), image.size, rect, hwnd, win32.frame(hwnd) if hwnd else None)
+    return Picture(out.getvalue(), image.size, rect)
 
 
 def draw_marks(image: Image.Image, area: Rect, scale: float, marks: list[tuple[int, Rect]]) -> None:

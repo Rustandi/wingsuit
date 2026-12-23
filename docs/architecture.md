@@ -78,8 +78,9 @@ apps, password fields and protected regions in every path, including titles, pop
 spoken output and diagnostics. If masks or safe capture are uncertain, refuse pixels. Check policy again before
 encoding and handoff. A changed permission revokes outstanding frames, not material already sent to a provider.
 
-Migrate legacy `picture=false` to at most Controls only. For former automatic pictures offer a clear window-sharing
-choice rather than expanding access. Start new or unreadable configurations conservatively. Preserve existing private
+Migrate legacy `picture=false` to at most Controls only. Former automatic pictures and new configurations
+start at This window, by the maintainer's decision, and the bar says so once. Start unreadable configurations at
+Controls only. Preserve existing private
 lists and allow a reset. Restrict local pipe access, keep authentication material out of fixtures and diagnostics,
 and reject malformed or oversized requests. No raw screenshots, typed content, titles, speech or URLs in metrics.
 A trusted local process, an arbitrary shell command or an external service is not contained by Wingsuit's policy.

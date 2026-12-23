@@ -6,10 +6,11 @@ import os
 import re
 import threading
 import time
+from dataclasses import replace
 
 import pytest
 
-from wingsuit import engine
+from wingsuit import capture, engine, observe, win32
 from wingsuit.inputs import ENTER, SHIFT
 from wingsuit.win32 import Rect
 
@@ -66,11 +67,11 @@ def test_each_conversation_has_its_own_numbers(rig, desk, form):
     assert "There is no 3 in your lists" in rig("click", "3", who="b").text
 
 
-def test_a_picture_leaves_out_private_windows(rig, desk, form):
+def test_a_picture_leaves_out_private_windows(rig, desk, form, monkeypatch):
     vault = desk.window("Vault - Bitwarden", "Bitwarden.exe", Rect(700, 100, 300, 300))
-    desk.raise_(form.hwnd)
+    monkeypatch.setattr(win32, "foreground", lambda: form.hwnd)
     assert rig("look", "--picture").picture
-    assert desk.pictures[-1]["hide"] == [vault.rect]
+    assert desk.pictures[-1]["layers"][-1] == (vault.rect, False)
 
 
 def test_a_private_window_is_not_read_or_used(rig, desk):
@@ -150,6 +151,147 @@ def test_points_are_pixels_of_the_last_picture(rig, desk):
     assert abs(where[0] - 960) <= 1
     assert abs(where[1] - 540) <= 1
     assert big
+
+
+def move(desk, w, rect, **more):
+    desk.stack[desk.stack.index(desk.find(w.hwnd))] = replace(w, rect=rect, **more)
+
+
+POINTED = (["click", "300,200"], ["drag", "300,200", "350,220"], ["scroll", "down", "--at", "300,200"],
+           ["hover", "300,200"], ["look", "--zoom", "300,200,50,50"])
+
+
+@pytest.mark.parametrize("command", POINTED)
+@pytest.mark.parametrize(("change", "why"), [
+    (lambda desk, w: move(desk, w, Rect(100, 100, 700, 600)), "another size"),
+    (lambda desk, w: move(desk, w, w.rect, minimized=True), "closed or minimized"),
+    (lambda desk, w: move(desk, w, w.rect, pid=9), "closed or minimized"),
+    (lambda desk, w: desk.stack.remove(w), "closed or minimized"),
+])
+def test_an_old_picture_gives_a_reason_and_no_input(rig, desk, form, command, change, why):
+    desk.window("Behind", "behind.exe", Rect(0, 0, 1900, 1000))
+    desk.raise_(form.hwnd)
+    rig("look", "--picture")
+    change(desk, form)
+    reply = rig(*command)
+    assert not reply.ok
+    assert why in reply.text
+    assert "look --picture" in reply.text
+    assert not desk.log
+    assert rig.engine.clients["a"].seen is None
+
+
+def test_a_point_follows_a_window_that_only_moved(rig, desk, form):
+    rig("look", "--picture")
+    move(desk, form, Rect(400, 150, 800, 600))
+    assert rig("hover", "300,200").ok
+    assert desk.mouse == (700, 350)
+
+
+@pytest.mark.parametrize("command", [["click", "800,10"], ["click", "10,600"], ["click", "-1,5"],
+                                     ["click", "9" * 400 + ",5"], ["drag", "10,10", "800,10"],
+                                     ["drag", "800,10", "10,10"], ["look", "--zoom", "10,10,0,20"],
+                                     ["look", "--zoom", "800,10,20,20"], ["look", "--zoom", "10,10,-20,20"]])
+def test_what_is_not_in_the_picture_is_refused(rig, desk, form, command):
+    rig("look", "--picture")  # 800x600, on a screen that goes on beside it
+    before = len(desk.pictures)
+    # argparse would take a word that begins with a minus for an option
+    words = [f" {word}" if word.startswith("-") and not word.startswith("--") else word for word in command]
+    assert not rig(*words).ok
+    assert not desk.log
+    assert len(desk.pictures) == before
+    assert rig("hover", "10,10").ok  # the picture itself is still good
+
+
+def test_a_zoom_of_a_zoom_still_points_at_the_same_thing(rig, desk, form):
+    rig("look", "--picture")
+    rig("look", "--zoom", "200,100,400,300")
+    rig("look", "--zoom", "100,50,100,100")
+    assert desk.pictures[-1]["rect"] == Rect(400, 250, 100, 100)
+    move(desk, form, Rect(110, 120, 800, 600))
+    rig("hover", "5,5")
+    assert desk.mouse == (415, 275)
+
+
+def test_a_picture_belongs_to_one_conversation(rig, desk, form):
+    rig("look", "--picture", who="a")
+    assert "there is none yet" in rig("click", "10,10", who="b").text
+    rig.engine.clients["b"].seen = rig.engine.clients["a"].seen
+    assert "another conversation" in rig("click", "10,10", who="b").text
+    assert not desk.log
+
+
+def test_after_scrolling_the_old_picture_is_not_used(rig, desk, form):
+    rig("look", "--picture", who="b")
+    rig("look", "--picture")
+    assert rig("scroll", "down", "--at", "300,200").ok
+    for who in "ab":
+        assert "scrolled" in rig("click", "300,200", who=who).text
+    assert not desk.did("click")
+    rig("look", "--picture")
+    assert rig("click", "300,200").ok
+
+
+def test_scrolling_something_into_view_also_makes_the_picture_old(rig, desk, form):
+    desk.add(form, "button", "Far", offscreen=True)
+    rig("look", "--picture")
+    assert "scrolled" in rig("drag", "300,200", "Far").text  # the start is not where it was in the picture
+    assert not desk.log
+    assert "scrolled" in rig("click", "300,200").text
+    assert not desk.log
+
+
+def test_an_old_picture_is_forgotten(rig, desk, form, monkeypatch):
+    rig("look", "--picture", who="a")
+    monkeypatch.setattr(observe, "KEEP_S", -1)
+    assert "minutes old" in rig("click", "10,10", who="a").text
+    rig("look", "--picture", who="a")
+    rig("look", "--picture", who="b")
+    assert rig.engine.clients["a"].seen is None
+    assert not desk.log
+
+
+def test_a_point_on_a_menu_that_has_closed_is_not_clicked(rig, desk, form, monkeypatch):
+    monkeypatch.setattr(win32, "foreground", lambda: form.hwnd)  # an open menu does not become the active window
+    menu = desk.window("", "editor.exe", Rect(200, 200, 100, 100), pid=form.pid)
+    desk.popups.add(menu.hwnd)
+    rig("look", "--picture")
+    assert rig("hover", "120,120").ok
+    desk.stack.remove(menu)
+    assert "no longer there" in rig("click", "120,120").text
+    assert not desk.did("click")
+
+
+def test_another_window_at_a_point_of_the_whole_screen(rig, desk, form):
+    rig("look", "--screen")
+    desk.window("Other", "other.exe", Rect(100, 100, 400, 400))
+    assert "Another window" in rig("click", "300,300").text
+    assert not desk.log
+
+
+def test_a_window_that_moves_during_the_picture(rig, desk, form, monkeypatch):
+    take = capture.take
+
+    def slow(*args, **more):
+        move(desk, form, Rect(300, 100, 800, 600))
+        return take(*args, **more)
+
+    monkeypatch.setattr(capture, "take", slow)
+    assert rig("look", "--picture").picture
+    assert "moved while" in rig("click", "10,10").text
+    assert not desk.log
+
+
+def test_a_window_that_changes_during_the_question(rig, desk, form):
+    rig("look", "--picture")
+
+    def ask(question, detail, halted):
+        move(desk, form, Rect(100, 100, 500, 600))
+        return "yes"
+
+    rig.stage.ask = ask
+    assert "another size" in rig("click", "300,200", "--confirm", "Send it").text
+    assert not desk.log
 
 
 def test_a_second_click_in_one_place_is_not_a_double_click(rig, desk, form, monkeypatch):

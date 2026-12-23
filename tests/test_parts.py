@@ -13,7 +13,6 @@ from PIL import Image
 
 from wingsuit import capture, config, inputs, safety, voice, watch, win32
 from wingsuit.apps import App, best
-from wingsuit.capture import Picture
 from wingsuit.inputs import ALT, CTRL, ENTER, SHIFT, WIN, BadKey, Hands, parse_chord
 from wingsuit.watch import RAWKEYBOARD, RAWMOUSE, Watcher
 from wingsuit.win32 import TAG, Rect
@@ -199,17 +198,10 @@ def test_letting_go_of_the_shortcut_is_reported(watcher):
 
 
 # ---- pictures --------------------------------------------------------------------------------------------------------------
-def test_a_point_in_a_picture_follows_the_window(monkeypatch):
-    monkeypatch.setattr(win32, "frame", lambda hwnd: Rect(300, 50, 1000, 500))
-    picture = Picture(b"", (500, 250), Rect(100, 100, 1000, 500), 7, Rect(100, 100, 1000, 500))
-    assert picture.to_screen(0, 0) == (301, 51)
-    assert picture.to_screen(499, 249) == (1299, 549)
-
-
 def test_hidden_parts_are_black_and_large_pictures_shrink(monkeypatch):
     monkeypatch.setattr(win32, "virtual_screen", lambda: Rect(0, 0, 4000, 2000))
     monkeypatch.setattr(capture, "grab", lambda rect: Image.new("RGB", (rect.w, rect.h), "white"))
-    picture = capture.take(Rect(0, 0, 4000, 2000), hide=[Rect(0, 0, 2000, 5000)])
+    picture = capture.take(Rect(0, 0, 4000, 2000), layers=[(Rect(0, 0, 4000, 2000), True), (Rect(0, 0, 2000, 5000), False)])
     import io
     image = Image.open(io.BytesIO(picture.data))
     assert image.size == picture.size == (1568, 784)
@@ -222,7 +214,8 @@ def test_settings_come_back_and_only_changes_are_written(monkeypatch, tmp_path):
     monkeypatch.setenv("WINGSUIT_HOME", str(tmp_path))
     assert config.load() == config.DEFAULTS
     config.save({**config.DEFAULTS, "effort": "medium"})
-    assert json.loads((tmp_path / "config.json").read_text(encoding="utf-8")) == {"effort": "medium"}
+    assert json.loads((tmp_path / "config.json").read_text(encoding="utf-8")) == {
+        "effort": "medium", "scope": "window", "picture": True}
     assert config.load()["effort"] == "medium"
 
 
@@ -230,7 +223,8 @@ def test_settings_come_back_and_only_changes_are_written(monkeypatch, tmp_path):
 def test_a_damaged_settings_file_does_not_stop_the_app(monkeypatch, tmp_path, text):
     monkeypatch.setenv("WINGSUIT_HOME", str(tmp_path))
     (tmp_path / "config.json").write_text(text, encoding="utf-8")
-    assert config.load() == config.DEFAULTS
+    readable = text.startswith("{")  # else nobody knows whether the person had turned pictures off
+    assert config.load() == {**config.DEFAULTS, "scope": "window" if readable else "controls"}
 
 
 def test_programs_are_found_by_the_names_people_use():
