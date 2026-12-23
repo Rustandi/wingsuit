@@ -248,8 +248,13 @@ class Rig:
         self.settings = {**DEFAULTS, "scope": "display", "private": list(DEFAULTS["private"])}
         self.engine = Engine(self.stage, self.watcher, self.settings, FakeReader(desk), self.hands, object())
 
-    def __call__(self, *argv: str, who: str = "a") -> Reply:
+    def __call__(self, *argv: str, who: Any = "a") -> Reply:
         return self.engine.run(list(argv), who)
+
+    def free(self) -> None:
+        """Whoever uses the screen is done with it."""
+        if lease := self.engine.leases.current():
+            self.engine.leases.end(lease, "It ended.")
 
 
 @pytest.fixture

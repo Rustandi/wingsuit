@@ -20,6 +20,7 @@ from wingsuit import config, win32
 from wingsuit.capture import Picture
 from wingsuit.engine import Mark, Reply
 from wingsuit.freehand import FreehandError
+from wingsuit.lease import IDLE_S, Caller, Leases
 from wingsuit.win32 import Rect
 
 
@@ -72,20 +73,23 @@ class FakeEngine:
         self.stage, self.settings, self.halt, self.last_front = stage, settings, threading.Event(), 0
         self.hands = type("Hands", (), {})()
         self.commands = []
-        self.stops, self.resumed, self.told = 0, 0, 0
+        self.stops, self.resumed, self.told, self.pardoned = 0, 0, 0, 0
+        self.leases = Leases(lambda process: True, lambda owner, why: None)
         self.command = threading.local()
 
     def run(self, argv, session="", gone=None):
-        self.commands.append((argv, session))
+        self.commands.append((argv, getattr(session, "id", session)))
+        self.caller = session
         return Reply("the list", Picture(b"jpeg", (10, 10), Rect(0, 0, 10, 10)) if "--picture" in argv else None)
 
     def stop(self):
         self.halt.set()
         self.stops += 1
 
-    def resume(self):
+    def resume(self, everyone=False):
         self.halt.clear()
         self.resumed += 1
+        self.pardoned += everyone
 
     def settings_changed(self):
         self.told += 1
@@ -833,3 +837,57 @@ def test_a_command_is_told_in_one_word_why_it_was_refused(app):
     assert app.answer(request, lambda: False) == {"ok": False, "text": "The person said no.", "reason": "declined"}
     app.engine.run = lambda *a: Reply("Clicked.")
     assert "reason" not in app.answer(request, lambda: False)
+
+
+# ---- whose turn it is on the screen ----------------------------------------------------------------------------------------
+def test_the_bar_keeps_the_screen_while_its_model_works_and_gives_it_back(app):
+    clock, leases = [0.0], app.engine.leases
+    leases.clock = lambda: clock[0]
+    app.send("One")
+    until(lambda: app.freehand.sent)
+    leases.leave(leases.enter(Caller("s1", trusted=True)))
+    app.freehand.says({"type": "user"})
+    until(lambda: app.live)
+    for _ in range(3):  # it thinks for long, and says so now and then
+        clock[0] += IDLE_S - 1
+        app.freehand.says({"type": "model_call"})
+        rest(0.03)
+    assert leases.current()
+    app.freehand.says({"type": "idle"})
+    until(lambda: not app.busy)
+    assert leases.current() is None
+
+
+def test_what_another_conversation_says_does_not_keep_the_screen_for_it(app):
+    clock, leases = [0.0], app.engine.leases
+    leases.clock = lambda: clock[0]
+    app.send("One")
+    until(lambda: app.freehand.sent)
+    leases.leave(leases.enter(Caller("other", trusted=True)))
+    app.freehand.says({"type": "user"}, {"type": "model_call"})
+    until(lambda: app.live)
+    clock[0] = IDLE_S - 1
+    app.freehand.says({"type": "model_call"}, {"type": "idle"})
+    until(lambda: not app.busy)
+    assert leases.current().owner == "other"  # and it is not taken away when the bar is done
+    clock[0] = IDLE_S + 1
+    assert leases.current() is None
+
+
+def test_the_app_tells_the_engine_who_calls(app, monkeypatch):
+    monkeypatch.setattr(module.callers, "lineage", lambda pid: (pid,))
+    app.answer({"argv": ["look"], "session": "other", "process": 7}, lambda: False)
+    assert (app.engine.caller.kind, app.engine.caller.lineage) == ("session", (7,))
+    app.send("One")
+    until(lambda: app.freehand.sent)
+    app.answer({"argv": ["look"], "session": r"C:\x\s1", "process": 8}, lambda: False)
+    assert (app.engine.caller.id, app.engine.caller.kind, app.engine.caller.trusted) == ("s1", "bar", False)
+
+
+def test_allow_again_is_for_everyone_and_a_new_message_is_not(app):
+    app.stop()
+    app.send("Two")
+    assert not app.engine.pardoned
+    app.stop()
+    app.allow()
+    assert app.engine.pardoned == 1
