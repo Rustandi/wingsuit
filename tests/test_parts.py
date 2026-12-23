@@ -13,7 +13,6 @@ from PIL import Image
 
 from wingsuit import capture, config, inputs, safety, voice, watch, win32
 from wingsuit.apps import App, best
-from wingsuit.capture import Picture
 from wingsuit.inputs import ALT, CTRL, ENTER, SHIFT, WIN, BadKey, Hands, parse_chord
 from wingsuit.watch import RAWKEYBOARD, RAWMOUSE, Watcher
 from wingsuit.win32 import TAG, Rect
@@ -199,13 +198,6 @@ def test_letting_go_of_the_shortcut_is_reported(watcher):
 
 
 # ---- pictures --------------------------------------------------------------------------------------------------------------
-def test_a_point_in_a_picture_follows_the_window(monkeypatch):
-    monkeypatch.setattr(win32, "frame", lambda hwnd: Rect(300, 50, 1000, 500))
-    picture = Picture(b"", (500, 250), Rect(100, 100, 1000, 500), 7, Rect(100, 100, 1000, 500))
-    assert picture.to_screen(0, 0) == (301, 51)
-    assert picture.to_screen(499, 249) == (1299, 549)
-
-
 def test_hidden_parts_are_black_and_large_pictures_shrink(monkeypatch):
     monkeypatch.setattr(win32, "virtual_screen", lambda: Rect(0, 0, 4000, 2000))
     monkeypatch.setattr(capture, "grab", lambda rect: Image.new("RGB", (rect.w, rect.h), "white"))

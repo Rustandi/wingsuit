@@ -76,6 +76,8 @@ As of 23 December 2026, from OpenAI's documentation and the source code of
 - Windows does not let it control programs that run as administrator.
 - When Windows does not tell it about your mouse and keyboard, it cannot notice you taking over. It then says so, and
   only looks and points until you restart it.
+- A point in a picture is refused when the window was resized or closed, when Wingsuit scrolled it, or after 5 minutes. It
+  cannot tell when you, or the app itself, moved things inside a window of the same size.
 - Stop cannot take back a click or key that Windows already has, or what an app does because of it.
 - In a program that does not tell Windows about its controls, such as a game, it can only go by the picture.
 - It has been tried on one PC, with Windows 11 and one screen at 100 %.
