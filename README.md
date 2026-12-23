@@ -96,6 +96,11 @@ WINGSUIT_LIVE=1 uv run pytest -q tests/test_live.py  # takes the real mouse and 
 
 To use your changes in the installed command, run `wingsuit quit` and then `uv tool install --reinstall ".[voice]"`.
 
+## Development plan
+
+The [open-source roadmap](docs/ROADMAP.md) describes proposed work, not installed features. See the
+[GitHub tracker](https://github.com/Rustandi/wingsuit/issues/1) to pick up a task or check dependencies.
+
 ## License
 
 [Apache 2.0](LICENSE)

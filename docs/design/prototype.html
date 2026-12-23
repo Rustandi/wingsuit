@@ -1,0 +1,750 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Wingsuit · Desktop controls</title>
+  <style>
+    * {
+      box-sizing: border-box;
+    }
+    body {
+      margin: 0;
+      color: #212431;
+      font:
+        14px "Segoe UI",
+        sans-serif;
+      background:
+        radial-gradient(ellipse at 100% 10%, #e2e5ff, transparent 52%),
+        radial-gradient(ellipse at 0% 100%, #fbe7df, transparent 55%), #f3f4f9;
+      min-height: 100vh;
+    }
+    main {
+      max-width: 1176px;
+      margin: auto;
+      padding: 34px 34px 25px;
+    }
+    header,
+    .row,
+    footer,
+    .group,
+    button,
+    .title {
+      display: flex;
+      align-items: center;
+    }
+    header,
+    .row,
+    footer {
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .group {
+      gap: 10px;
+    }
+    .title {
+      gap: 12px;
+      font-size: 23px;
+      letter-spacing: -0.9px;
+      font-weight: 600;
+    }
+    .title small {
+      font-size: 14px;
+      letter-spacing: -0.2px;
+      font-weight: 400;
+      border-left: 1px solid #c4c8d6;
+      padding: 3px 14px;
+    }
+    svg {
+      flex-shrink: 0;
+      width: 18px;
+      height: 18px;
+      fill: none;
+      stroke: currentColor;
+      stroke-width: 1.65;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+    }
+    .wing {
+      width: 26px;
+      height: 26px;
+      stroke: none;
+    }
+    .tiny {
+      width: 14px;
+      height: 14px;
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 60px;
+      margin: 32px 0 29px;
+    }
+    .stack {
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 30px;
+      min-width: 0;
+    }
+    h2 {
+      font-size: 15px;
+      letter-spacing: -0.25px;
+      font-weight: 600;
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      margin: 0 0 13px;
+    }
+    h2 i {
+      font-size: 11px;
+      letter-spacing: 1px;
+      font-style: normal;
+      color: #736a9e;
+    }
+    .card {
+      --bg: #1a1b21;
+      --fg: #fafaff;
+      --dim: #b7b9c8;
+      --line: #393941;
+      --b: #2b2c34;
+      --accent: #bdaaff;
+      --tint: #332e46;
+      --g: #83e5bc;
+      --red: #ffa7a4;
+      --yellow: #ffce83;
+      background: var(--bg);
+      color: var(--fg);
+      padding: 16px 18px;
+      border-radius: 19px;
+      box-shadow:
+        0 10px 22px -10px #1b153b36,
+        0 2px 4px #1b153b16,
+        inset 0 0 0 1px #66668230;
+      font-size: 14px;
+    }
+    .light .card {
+      --bg: #fff;
+      --fg: #232332;
+      --dim: #5c6172;
+      --line: #dcdde6;
+      --b: #f1f2f7;
+      --accent: #6942bc;
+      --tint: #efebff;
+      --g: #177460;
+      --red: #b3383c;
+      --yellow: #885916;
+    }
+    button,
+    input {
+      font: inherit;
+      color: inherit;
+      border: 0;
+      background: none;
+      min-width: 0;
+    }
+    button {
+      justify-content: center;
+      cursor: pointer;
+      gap: 6px;
+      font-size: 13px;
+      padding: 8px 10px;
+      font-weight: 500;
+      border-radius: 9px;
+      white-space: nowrap;
+    }
+    button:focus-visible,
+    input:focus-visible {
+      outline: 2px solid #9781e9;
+      outline-offset: 2px;
+    }
+    button:hover {
+      filter: brightness(1.15);
+      box-shadow: inset 0 0 0 1px #9998b377;
+    }
+    .ghost {
+      border: 1px solid #c8c9d5;
+      background: #ffffff70;
+    }
+    .muted,
+    footer,
+    .title small {
+      color: #656879;
+    }
+    .card .muted {
+      color: var(--dim);
+    }
+    .soft {
+      background: var(--b);
+      color: var(--fg);
+    }
+    .highlight {
+      color: var(--accent);
+      background: var(--tint);
+    }
+    .solid {
+      background: var(--accent);
+      color: var(--bg);
+      font-weight: 600;
+    }
+    .red {
+      color: var(--red);
+      border: 1px solid #ee77774d;
+      background: #ea606015;
+    }
+    .pad {
+      padding: 0;
+      max-width: 100%;
+      overflow: hidden;
+    }
+    .pad button {
+      padding: 5px 7px;
+    }
+    .mini {
+      font-size: 12px;
+    }
+    .compose {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      margin-top: 14px;
+    }
+    .compose input {
+      flex: 1;
+      padding: 5px 0;
+      font-size: 16px;
+      letter-spacing: -0.35px;
+    }
+    .compose input::placeholder {
+      color: var(--dim);
+    }
+    .square {
+      padding: 9px;
+    }
+    .separator {
+      border-top: 1px solid var(--line);
+      margin: 13px 0;
+    }
+    .done {
+      color: var(--g);
+    }
+    .caution {
+      color: var(--yellow);
+    }
+    .ring {
+      background: conic-gradient(#ffae3c, #ff5b8b, #9b70ff, #6660ff, #ffae3c);
+      width: 20px;
+      height: 20px;
+      border-radius: 20px;
+      display: grid;
+      place-items: center;
+      flex-shrink: 0;
+    }
+    .ring:before {
+      content: "";
+      background: var(--bg);
+      border-radius: 100%;
+      width: 14px;
+      height: 14px;
+    }
+    .sub {
+      font-size: 12px;
+      line-height: 1.55;
+      color: var(--dim);
+      margin-top: 4px;
+    }
+    strong {
+      font-weight: 600;
+      letter-spacing: -0.18px;
+    }
+    .app {
+      color: #292d39;
+      background: #fff;
+      border-radius: 14px;
+      overflow: hidden;
+      box-shadow:
+        0 4px 16px -8px #31235624,
+        inset 0 0 0 1px #20204915;
+      font-size: 13px;
+    }
+    .chrome {
+      padding: 12px 17px;
+      background: #f8f9fc;
+      border-bottom: 1px solid #eaecf2;
+      font-weight: 500;
+    }
+    .form {
+      padding: 14px 18px 16px;
+    }
+    .input {
+      border: 1px solid #d8dae4;
+      padding: 7px 10px;
+      border-radius: 6px;
+      flex: 1;
+    }
+    .guided {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      margin: 17px 0 0;
+    }
+    .target {
+      width: 16px;
+      height: 16px;
+      border: 1.5px solid #8b8c95;
+      border-radius: 4px;
+      margin: 0 2px;
+      outline: 2px solid #9959f7;
+      outline-offset: 5px;
+      box-shadow: 0 0 0 10px #ae91fb3a;
+      accent-color: #7552ce;
+      cursor: pointer;
+    }
+    .hint {
+      background: #282433;
+      border-radius: 8px;
+      position: relative;
+      color: #fff;
+      padding: 9px 12px;
+      font-size: 12px;
+      margin-left: 7px;
+    }
+    .hint:before {
+      position: absolute;
+      content: "";
+      border: 6px solid transparent;
+      border-right-color: #282433;
+      left: -11px;
+      top: 10px;
+    }
+    label {
+      cursor: pointer;
+    }
+    .review .row {
+      align-items: center;
+    }
+    .review h3 {
+      margin: 15px 0 12px;
+      font-size: 20px;
+      font-weight: 600;
+      letter-spacing: -0.6px;
+    }
+    .facts {
+      background: var(--b);
+      border-radius: 11px;
+      font-size: 13px;
+      padding: 12px 14px;
+      display: grid;
+      grid-template-columns: 96px 1fr;
+      gap: 8px;
+    }
+    .facts span {
+      color: var(--dim);
+    }
+    .buttons {
+      justify-content: flex-end;
+      gap: 8px;
+    }
+    .review .buttons {
+      margin-top: 16px;
+    }
+    .review button {
+      padding: 10px 14px;
+    }
+    .buttons .soft {
+      border: 1px solid var(--line);
+    }
+    footer {
+      border-top: 1px solid #cdcddb;
+      padding-top: 16px;
+      font-size: 12px;
+    }
+    footer button {
+      font-size: 12px;
+      padding: 3px;
+      color: #42445c;
+    }
+    .chip {
+      border: 1px solid var(--line);
+      font-size: 12px;
+    }
+    .kbd {
+      font-size: 11px;
+      color: var(--dim);
+      letter-spacing: 0.1px;
+    }
+    .nowrap {
+      white-space: nowrap;
+    }
+    [hidden] {
+      display: none !important;
+    }
+    @media (max-width: 1050px) {
+      .grid {
+        gap: 28px;
+      }
+      .group {
+        gap: 6px;
+      }
+      main {
+        padding: 24px;
+      }
+      .kbd {
+        display: none;
+      }
+      .card {
+        padding: 15px;
+      }
+      .compose input {
+        font-size: 14px;
+      }
+    }
+    @media (max-width: 930px) {
+      .grid {
+        grid-template-columns: 1fr;
+      }
+      .stack {
+        gap: 28px;
+      }
+      main {
+        max-width: 600px;
+      }
+    }
+    @media (max-width: 520px) {
+      main {
+        padding: 18px 11px;
+      }
+      .wide,
+      .title small {
+        display: none;
+      }
+      .group,
+      .row {
+        gap: 6px;
+      }
+      .card {
+        padding: 13px 12px;
+      }
+      button {
+        padding: 7px;
+        font-size: 12px;
+      }
+      .app .row,
+      .wrap,
+      footer {
+        flex-wrap: wrap;
+      }
+      .review button {
+        padding: 9px;
+      }
+      .hint {
+        max-width: 145px;
+      }
+      .facts {
+        grid-template-columns: 70px 1fr;
+      }
+      .guided {
+        gap: 9px;
+      }
+      .input {
+        min-width: 95px;
+      }
+    }
+    .buttons,
+    .row,
+    .guided {
+      flex-wrap: wrap;
+    }
+    .card button {
+      min-height: 32px;
+    }
+    .card button:focus-visible,
+    .card input:focus-visible {
+      outline-color: var(--accent);
+    }
+    .hint {
+      overflow-wrap: anywhere;
+    }
+    @media (max-width: 380px) {
+      .nowrap {
+        white-space: normal;
+      }
+      .group {
+        flex-wrap: wrap;
+      }
+      .compose {
+        gap: 4px;
+      }
+    }
+  </style>
+  <svg width="0" height="0" style="position: absolute">
+    <defs>
+      <linearGradient id="rain" x2="1" y2="0.4">
+        <stop stop-color="#ffc22b" />
+        <stop offset=".36" stop-color="#ff6643" />
+        <stop offset=".65" stop-color="#f445a6" />
+        <stop offset="1" stop-color="#714bff" />
+      </linearGradient>
+      <symbol id="logo" viewBox="0 0 20 20">
+        <path
+          fill="url(#rain)"
+          d="M10 1Q13 7 19.5 14Q15 13 12.7 13Q12 16 10 19Q8 16 7.3 13Q5 13 .5 14Q7 7 10 1"
+        />
+      </symbol>
+      <symbol id="sun" viewBox="0 0 24 24">
+        <circle cx="12" cy="12" r="4" />
+        <path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1 1m12 12 1 1M5 19l1-1M18 6l1-1" />
+      </symbol>
+      <symbol id="arrow" viewBox="0 0 24 24"><path d="M12 20V4m-7 7 7-7 7 7" /></symbol>
+      <symbol id="window" viewBox="0 0 24 24">
+        <rect x="2" y="4" width="20" height="16" rx="3" />
+        <path d="M2 9h20M6 6.5h.1" />
+      </symbol>
+      <symbol id="mic" viewBox="0 0 24 24">
+        <rect x="9" y="2" width="6" height="12" rx="3" />
+        <path d="M5 11a7 7 0 0 0 14 0m-7 7v4m-3 0h6" />
+      </symbol>
+      <symbol id="shield" viewBox="0 0 24 24">
+        <path d="M3.5 5 12 2l8.5 3v6q0 7-8.5 11Q3.5 18 3.5 11ZM8 11l3 3 5-5" />
+      </symbol>
+      <symbol id="pause" viewBox="0 0 24 24"><path stroke-width="3" d="M8 5v14M16 5v14" /></symbol>
+      <symbol id="stop" viewBox="0 0 24 24">
+        <rect fill="currentColor" stroke="none" x="5" y="5" width="14" height="14" rx="3" />
+      </symbol>
+      <symbol id="tick" viewBox="0 0 24 24"><path d="M4 12l5 5L20 6" /></symbol>
+      <symbol id="down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6" /></symbol>
+      <symbol id="box" viewBox="0 0 24 24">
+        <path d="M3 7l9-5 9 5v10l-9 5-9-5Zm0 0 9 5 9-5m-9 5v10M7 5l9 5" />
+      </symbol>
+      <symbol id="back" viewBox="0 0 24 24"><path d="M4 5v6h6M4 11a8 8 0 1 1 1 6" /></symbol>
+    </defs>
+  </svg>
+  <main>
+    <header>
+      <div class="title" role="heading" aria-level="1">
+        <svg class="wing"><use href="#logo" /></svg>Wingsuit <small>Desktop controls for FreeHand</small>
+      </div>
+      <button class="ghost" onclick="toggleTheme(this)">
+        <svg><use href="#sun" /></svg><span>Light bars</span>
+      </button>
+    </header>
+    <div class="grid">
+      <div class="stack">
+        <section>
+          <h2><i>01</i> Ask in context</h2>
+          <div class="card">
+            <div class="row">
+              <div class="group">
+                <svg class="done"><use href="#window" /></svg><strong>New parcel</strong>
+              </div>
+              <button
+                class="chip"
+                id="scope"
+                onclick="cycle(this,['Controls only','Window + controls','No screen access'])"
+              >
+                <span>Controls only</span><svg class="tiny"><use href="#down" /></svg>
+              </button>
+            </div>
+            <form class="compose" onsubmit="event.preventDefault();startTask()">
+              <button
+                type="button"
+                class="square soft"
+                aria-label="Simulate dictation"
+                onclick="$('request').value='Add gift wrap and save a draft'"
+              >
+                <svg><use href="#mic" /></svg></button
+              ><input
+                id="request"
+                placeholder="What should I do in New parcel?"
+                aria-label="Example instruction"
+              /><button class="square solid" aria-label="Try sample">
+                <svg><use href="#arrow" /></svg>
+              </button>
+            </form>
+            <div class="separator"></div>
+            <div class="row">
+              <button class="highlight" onclick="cycle(this,['Ask first','Only show me',`Don't ask`])">
+                <svg><use href="#shield" /></svg><span>Ask first</span
+                ><svg class="tiny"><use href="#down" /></svg></button
+              ><span class="sub nowrap">Hold Ctrl + Alt + Space to talk</span>
+            </div>
+          </div>
+        </section>
+        <section>
+          <h2><i>02</i> Working</h2>
+          <div class="card" aria-live="polite">
+            <div class="row wrap">
+              <div class="group">
+                <div class="ring" id="ring"></div>
+                <div style="max-width: 248px">
+                  <strong
+                    id="task"
+                    style="display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis"
+                    >Adding gift wrap</strong
+                  >
+                  <div class="sub" id="tasknote">New parcel · 2 steps complete</div>
+                </div>
+              </div>
+              <div class="group">
+                <button
+                  class="soft"
+                  onclick="run(this.lastElementChild.textContent==='Resume'?'work':'pause')"
+                  id="pauseBtn"
+                >
+                  <svg class="tiny"><use href="#pause" /></svg><span>Pause</span></button
+                ><button class="red" onclick="run('stop')">
+                  <svg class="tiny"><use href="#stop" /></svg>Stop
+                </button>
+              </div>
+            </div>
+            <div id="history" hidden>
+              <div class="separator"></div>
+              <div class="sub">✓ &nbsp; Entered recipient &nbsp; · &nbsp; ✓ &nbsp; Selected Large</div>
+            </div>
+            <div class="separator"></div>
+            <div class="row">
+              <div class="pad">
+                <button
+                  class="muted mini"
+                  aria-controls="history"
+                  aria-expanded="false"
+                  onclick="toggleSteps(this)"
+                >
+                  <span>Show steps</span><svg class="tiny"><use href="#down" /></svg>
+                </button>
+              </div>
+              <span class="kbd">Esc twice to stop</span>
+            </div>
+          </div>
+        </section>
+        <section>
+          <h2><i>03</i> You take over</h2>
+          <div class="card">
+            <div class="row wrap">
+              <div class="group">
+                <svg class="caution"><use href="#pause" /></svg
+                ><strong id="handoff">Paused · You have control</strong>
+              </div>
+              <button class="soft" onclick="handoff(this)">Resume</button>
+            </div>
+            <div class="sub" id="hold">I’ll wait for you to resume, even if the mouse stops moving.</div>
+          </div>
+        </section>
+      </div>
+      <div class="stack">
+        <section>
+          <h2><i>04</i> Show me</h2>
+          <div class="app">
+            <div class="chrome row">
+              <div class="group">
+                <svg><use href="#box" /></svg>New parcel
+              </div>
+              <span class="muted">— &nbsp; &nbsp; □ &nbsp; &nbsp; ×</span>
+            </div>
+            <div class="form">
+              <div class="row">
+                <span>Name</span>
+                <div class="input">Rustandi</div>
+                <span>Size</span>
+                <div class="input row">
+                  Large<svg class="tiny"><use href="#down" /></svg>
+                </div>
+              </div>
+              <div class="guided">
+                <input
+                  id="gift"
+                  type="checkbox"
+                  class="target"
+                  onchange="$('guide').textContent=this.checked?'Gift wrap is on.':'Click here to add gift wrap.'"
+                /><label for="gift">Gift wrap</label>
+                <div class="hint" id="guide">Click here to add gift wrap.</div>
+              </div>
+            </div>
+          </div>
+        </section>
+        <section>
+          <h2><i>05</i> Review before sending</h2>
+          <div class="card review" aria-live="polite">
+            <div class="row">
+              <div class="group caution">
+                <svg><use href="#shield" /></svg><strong id="phase">Waiting for you</strong>
+              </div>
+              <span class="muted mini">New parcel</span>
+            </div>
+            <h3 id="heading">Send this parcel request?</h3>
+            <div class="facts">
+              <span>Recipient</span><strong>Rustandi</strong><span>Size</span><strong>Large</strong
+              ><span>Gift wrap</span><strong>Included</strong>
+            </div>
+            <div class="buttons group" id="reviewBtns">
+              <button class="muted" onclick="review('Cancelled','Nothing was sent.')">Cancel</button
+              ><button class="soft" onclick="review('Your turn','Edit the draft in New parcel.')">
+                Edit draft</button
+              ><button class="solid" onclick="review('Demo complete','Parcel request sent · simulated')">
+                Send request
+              </button>
+            </div>
+            <button id="again" class="soft" style="margin-top: 16px" hidden onclick="review()">
+              Back to review
+            </button>
+          </div>
+        </section>
+      </div>
+    </div>
+    <footer>
+      <div>
+        Interactive design study &nbsp; / &nbsp; Independent examples. No desktop access or real actions.
+      </div>
+      <button onclick="location.reload()">
+        <svg class="tiny"><use href="#back" /></svg>Reset examples
+      </button>
+    </footer>
+  </main>
+  <script>
+    const $ = (id) => document.getElementById(id);
+    function cycle(el, a) {
+      let s = el.querySelector("span");
+      s.textContent = a[(a.indexOf(s.textContent) + 1) % a.length];
+    }
+    function toggleTheme(button) {
+      const light = document.body.classList.toggle("light");
+      button.lastElementChild.textContent = light ? "Dark bars" : "Light bars";
+    }
+    function toggleSteps(button) {
+      const history = $("history");
+      history.hidden = !history.hidden;
+      button.setAttribute("aria-expanded", String(!history.hidden));
+      button.firstElementChild.textContent = history.hidden ? "Show steps" : "Hide steps";
+    }
+    function handoff(button) {
+      $("handoff").textContent = "Resumed in New parcel";
+      $("hold").textContent = "Checked the active window before continuing.";
+      button.hidden = true;
+    }
+    let original = "Adding gift wrap";
+    function startTask() {
+      original = $("request").value.trim() || "Adding gift wrap";
+      run("work");
+    }
+    function run(state) {
+      const w = state === "work",
+        p = state === "pause";
+      $("task").textContent = w ? original : p ? "Paused" : "Stopped";
+      $("tasknote").textContent = w
+        ? "New parcel  ·  2 steps complete"
+        : p
+          ? "Waiting for you to resume"
+          : "Start again with a new request";
+      $("ring").hidden = !w;
+      $("pauseBtn")
+        .querySelector("use")
+        .setAttribute("href", p ? "#arrow" : "#pause");
+      $("pauseBtn").hidden = !w && !p;
+      $("pauseBtn").lastElementChild.textContent = p ? "Resume" : "Pause";
+    }
+    function review(state, text) {
+      $("reviewBtns").hidden = !!state;
+      $("again").hidden = !state;
+      $("phase").textContent = state || "Waiting for you";
+      $("heading").textContent = text || "Send this parcel request?";
+    }
+  </script>
+</html>
