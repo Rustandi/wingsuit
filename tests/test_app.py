@@ -72,6 +72,8 @@ class FakeEngine:
         self.stage, self.settings, self.halt, self.last_front = stage, settings, threading.Event(), 0
         self.hands = type("Hands", (), {})()
         self.commands = []
+        self.stops, self.resumed = 0, 0
+        self.command = threading.local()
 
     def run(self, argv, session="", gone=None):
         self.commands.append((argv, session))
@@ -79,9 +81,14 @@ class FakeEngine:
 
     def stop(self):
         self.halt.set()
+        self.stops += 1
 
     def resume(self):
         self.halt.clear()
+        self.resumed += 1
+
+    def began(self):
+        return getattr(self.command, "stops", self.stops)
 
     def where(self, mark):
         return mark.rect
@@ -94,18 +101,34 @@ class FakeEngine:
 
 class FakeEar:
     def __init__(self, on_level):
-        self.words = "open paint"
+        self.words, self.on, self.starts, self.writes = "open paint", False, 0, 0
+        self.may_start, self.may_write = threading.Event(), threading.Event()
+        self.may_start.set()
+        self.may_write.set()
 
-    def start(self, microphone=""): ...
+    def start(self, microphone="", wanted=lambda: True):
+        self.starts += 1
+        self.may_start.wait(5)
+        self.on = wanted()
 
-    def stop(self):
+    def stop(self, wanted=lambda: True):
+        if wanted():
+            self.on = False
         return b"sound"
+
+    def drop(self):
+        self.on = False
 
     def load(self, size, tell=None):
         self.loads = [*getattr(self, "loads", []), (size, tell is not None)]
 
     def write(self, sound):
-        return self.words
+        self.writes += 1
+        words = self.words
+        self.may_write.wait(5)
+        if isinstance(words, Exception):
+            raise words
+        return words
 
 
 class FakeMouth:
@@ -119,6 +142,7 @@ class FakeMouth:
 class Watch(FakeWatcher):
     def __init__(self, on_stop, on_hotkey, hotkeys):
         super().__init__()
+        self.on_stop = on_stop
         self.hotkey, self.ready = hotkeys[0], threading.Event()
         self.ready.set()
 
@@ -318,7 +342,7 @@ def test_a_new_conversation_forgets_the_old_one(app):
     old = app.freehand
     app.new()
     until(lambda: old.interrupted == 1)
-    assert old.closed
+    until(lambda: old.closed)
     assert app.freehand is not old
     app.send("Two")
     until(lambda: app.freehand.sent)
@@ -438,6 +462,270 @@ def test_silence_is_not_sent(app):
     assert not app.freehand.sent
 
 
+# ---- a stop is final -------------------------------------------------------------------------------------------------------
+def quiet_after_stop(app):
+    """Nothing of what was stopped came back."""
+    rest(0.2)
+    assert not app.freehand.sent
+    assert not app.busy
+    assert app.engine.halt.is_set()
+    assert not app.engine.resumed
+    assert not app.stage.talking
+    assert app.bar.doing.text().startswith("Stopped")
+    assert not app.bar.reply_box.toPlainText()
+
+
+def test_stop_while_listening_lets_go_of_the_microphone(app):
+    app.talk()
+    until(lambda: app.ear.on)
+    app.stop()
+    assert not app.ear.on
+    assert not app.listening
+    quiet_after_stop(app)
+
+
+def test_stop_while_the_microphone_is_still_starting(app):
+    app.ear.may_start.clear()
+    app.talk()
+    until(lambda: app.ear.starts)
+    app.stop()
+    app.ear.may_start.set()
+    quiet_after_stop(app)
+    assert not app.ear.on
+
+
+@pytest.mark.parametrize("words", ["delete it", "", RuntimeError("no memory")])
+def test_words_written_down_after_a_stop_are_forgotten(app, words):
+    app.ear.words = words
+    app.ear.may_write.clear()
+    app.talk()
+    app.talk()
+    until(lambda: app.ear.writes)
+    app.stop()
+    app.ear.may_write.set()
+    quiet_after_stop(app)
+    assert not any(app.mouth.lines)
+
+
+def test_words_that_are_on_their_way_to_the_window_are_stopped_too(app):
+    app.talk()
+    app.talk()
+    end = time.monotonic() + 0.3
+    while time.monotonic() < end:  # the signal is sent, while the windows do nothing
+        time.sleep(0.01)
+    assert app.ear.writes
+    app.stop()
+    quiet_after_stop(app)
+
+
+def test_esc_twice_stops_listening_and_writing_down(app):
+    app.talk()
+    until(lambda: app.ear.on)
+    app.watcher.on_stop()
+    assert not app.ear.on
+    assert app.engine.halt.is_set()
+    until(lambda: not app.listening)
+    quiet_after_stop(app)
+    app.ear.may_write.clear()
+    app.talk()
+    app.talk()
+    until(lambda: app.ear.writes)
+    app.watcher.on_stop()
+    until(lambda: not app.stage.talking)
+    app.ear.may_write.set()
+    quiet_after_stop(app)
+
+
+def test_talking_after_a_stop_does_not_wait_for_what_was_stopped(app):
+    app.ear.words = "delete it"
+    app.ear.may_write.clear()
+    app.talk()
+    app.talk()
+    until(lambda: app.ear.writes)
+    app.stop()
+    app.ear.words = "save it"
+    app.talk()
+    until(lambda: app.ear.on)
+    app.talk()
+    until(lambda: app.ear.writes == 2)
+    app.ear.may_write.set()
+    until(lambda: app.freehand.sent)
+    rest()
+    assert [text.split("\n")[0] for text, _ in app.freehand.sent] == ["save it"]
+
+
+def test_a_shortcut_held_during_a_stop_does_not_start_or_end_anything(app):
+    app.hotkey.emit(True)
+    app.stop()
+    rest(0.3)
+    assert not app.ear.starts
+    app.talk()  # with the button, while the shortcut is still down
+    app.hotkey.emit(False)
+    rest()
+    assert app.listening
+
+
+def test_a_new_conversation_forgets_what_was_being_said(app):
+    app.ear.may_write.clear()
+    app.talk()
+    app.talk()
+    until(lambda: app.ear.writes)
+    app.new()
+    app.ear.may_write.set()
+    rest(0.2)
+    assert not app.stage.talking
+    assert not app.freehand.sent
+
+
+def test_quitting_lets_go_of_the_microphone(app, monkeypatch):
+    monkeypatch.setattr(module.QApplication, "quit", lambda: None)
+    app.talk()
+    until(lambda: app.ear.on)
+    app.on_wanted("quit")
+    assert not app.ear.on
+    rest()
+    assert not app.freehand.sent
+
+
+def test_a_second_recording_goes_on_while_the_first_is_written_down(app):
+    app.ear.may_write.clear()
+    app.talk()
+    app.talk()
+    until(lambda: app.ear.writes)
+    app.talk()
+    app.ear.may_write.set()
+    until(lambda: app.freehand.sent)
+    assert app.listening
+    assert app.stage.talking
+
+
+def test_a_failure_from_before_a_stop_is_not_shown(app):
+    app.send("One")
+    stops = app.engine.stops
+    app.stop()
+    app.failed.emit(stops, "One", "Freehand is gone")
+    rest()
+    assert app.bar.doing.text().startswith("Stopped")
+    assert not app.bar.field.toPlainText()
+
+
+def test_stopping_twice_is_like_stopping_once(app):
+    app.send("One")
+    until(lambda: app.freehand.sent)
+    app.stop()
+    app.stop()
+    rest()
+    assert app.freehand.interrupted == 1
+    assert app.bar.doing.text().startswith("Stopped")
+
+
+@pytest.mark.parametrize("ended", [False, True])
+def test_stop_does_not_wait_for_freehand(app, ended):
+    app.send("One")
+    until(lambda: app.freehand.sent)
+    answered, interrupt = threading.Event(), app.freehand.interrupt
+    app.freehand.interrupt = lambda: (answered.wait(5), interrupt())
+    start = time.monotonic()
+    app.stop()
+    assert time.monotonic() - start < 1
+    if ended:  # the turn came to its own end while the interrupt was on its way
+        app.freehand.idle.set()
+    app.send("Two")
+    rest(0.3)
+    assert len(app.freehand.sent) == 1  # else the interrupt could arrive after it, and stop the wrong one
+    answered.set()
+    until(lambda: len(app.freehand.sent) == 2)
+    assert app.freehand.interrupted == 1
+
+
+def test_a_stopped_turn_cannot_use_the_screen_after_a_new_message(app):
+    app.send("One")
+    until(lambda: app.freehand.sent)
+    answered, interrupt = threading.Event(), app.freehand.interrupt
+    app.freehand.interrupt = lambda: (answered.wait(5), interrupt())
+    app.stop()
+    app.send("Two")
+    before = len(app.engine.commands)
+    reply = app.answer({"argv": ["click", "Send"], "session": "s1"}, lambda: False)
+    assert not reply["ok"]
+    assert "pressed stop" in reply["text"]
+    assert len(app.engine.commands) == before
+    app.freehand.says({"type": "user"}, {"type": "text", "delta": "old words"}, {"type": "idle"})
+    answered.set()
+    until(lambda: len(app.freehand.sent) == 2)
+    rest()
+    assert app.busy
+    assert not app.bar.reply_box.toPlainText()
+    assert app.answer({"argv": ["click", "Save"], "session": "s1"}, lambda: False)["ok"]
+
+
+def test_allow_does_not_revive_a_turn_that_still_ends(app):
+    app.send("One")
+    until(lambda: app.freehand.sent)
+    app.freehand.interrupt = lambda: None
+    app.stop()
+    app.allow()
+    click = {"argv": ["click", "Send"], "session": "s1"}
+    assert not app.answer(click, lambda: False)["ok"]
+    app.freehand.idle.set()
+    app.freehand.says({"type": "idle"})
+    until(lambda: app.answer(click, lambda: False)["ok"])
+
+
+def test_a_conversation_that_was_left_cannot_go_on_using_the_screen(app):
+    app.send("One")
+    until(lambda: app.freehand.sent)
+    old = app.freehand
+    old.interrupt = lambda: None
+    app.new()
+    click = {"argv": ["click", "Send"], "session": "s1"}
+    assert not app.answer(click, lambda: False)["ok"]
+    old.idle.set()
+    old.says({"type": "idle"})
+    until(lambda: old.closed)
+    assert app.answer(click, lambda: False)["ok"]  # the person may go on with it in Freehand's own window
+
+
+def test_what_a_stopped_command_still_shows_is_dropped(app):
+    app.send("One")
+    until(lambda: app.freehand.sent)
+    answers = []
+
+    def command():
+        app.engine.command.stops = app.engine.stops - 1  # it began before the stop
+        app.stage.show(Mark("circle", Rect(10, 10, 50, 20)))
+        app.stage.say("old words", True)
+        app.stage.doing("Clicking Send")
+        answers.append(app.stage.ask('Click "Send"?', "in Mail", lambda: False))
+
+    app.stop()
+    app.send("Two")
+    thread = threading.Thread(target=command)
+    thread.start()
+    finish(thread)
+    rest()
+    assert answers == ["late"]
+    assert not app.bar.question
+    assert not app.overlay.drawn
+    assert not app.bar.reply_box.toPlainText()
+    assert app.bar.doing.text() != "Clicking Send"
+    assert "old words" not in app.mouth.lines
+
+
+def test_it_says_when_the_person_cannot_be_noticed(qt, app, monkeypatch):
+    class Blind(Watch):
+        def __init__(self, *args):
+            super().__init__(*args)
+            self.problem = "Windows refused"
+
+    monkeypatch.setattr(module, "Watcher", Blind)
+    blind = module.App()
+    assert "will not use the mouse or keyboard: Windows refused" in blind.bar.reply_box.toPlainText()
+    assert blind.bar.isVisible()
+    blind.tray.hide()
+    blind.bar.hide()
+
+
 # ---- commands from other conversations -------------------------------------------------------------------------------------
 def test_another_conversation_shows_the_bar_and_can_be_stopped(app):
     reply = app.answer({"argv": ["look", "--picture"], "session": r"C:\x\sessions\other"}, lambda: False)
@@ -445,12 +733,13 @@ def test_another_conversation_shows_the_bar_and_can_be_stopped(app):
     assert "10x10" in reply["picture"]["caption"]
     assert app.engine.commands == [(["look", "--picture"], "other")]
     until(app.bar.isVisible)
-    app.esc_twice.emit()
-    until(app.engine.halt.is_set)
+    app.watcher.on_stop()
+    assert app.engine.halt.is_set()  # at once, however busy the windows are
+    until(lambda: app.bar.stop_button.text() == "Allow again")
 
 
 def test_esc_twice_means_nothing_when_there_is_nothing_to_stop(app):
-    app.esc_twice.emit()
+    app.watcher.on_stop()
     rest()
     assert not app.engine.halt.is_set()
 

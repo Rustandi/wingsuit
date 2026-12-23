@@ -457,7 +457,7 @@ class Bar(QWidget):
         self.detail.setText(question.detail)
         self.detail.setVisible(bool(question.detail))
         self.yes.setEnabled(False)  # so that a click meant for something else is not a yes
-        QTimer.singleShot(450, lambda: self.yes.setEnabled(True))
+        QTimer.singleShot(450, lambda: self.yes.setEnabled(self.question is question))  # not for a later one
         self.card.show()
         self.open(focus=False)
         self.fit()

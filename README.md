@@ -29,7 +29,7 @@ To update, run `wingsuit quit`, `uv tool upgrade wingsuit` and `wingsuit setup`.
 | "Do …" | it does it for you |
 | Write or talk while it works | it finishes the action it is at, then follows the new message |
 | Use the mouse or keyboard | it waits, and goes on when you pause |
-| **Esc** twice, or **Stop** | nothing more happens until you write again |
+| **Esc** twice, or **Stop** | nothing more happens until you write or talk again, or press **Allow again**. What you were saying is forgotten |
 
 The bar also says how much it may do. **Ask first** asks before it sends, pays or deletes. **Only show me** never clicks.
 **Don't ask** is for when you trust it. Model, effort, mouse speed, voice and your own instructions are in Settings.
@@ -74,6 +74,9 @@ As of 23 December 2026, from OpenAI's documentation and the source code of
 - Asking first goes by the names of buttons and keys. It is a seat belt, not a lock: a button with an unusual name gets
   through.
 - Windows does not let it control programs that run as administrator.
+- When Windows does not tell it about your mouse and keyboard, it cannot notice you taking over. It then says so, and
+  only looks and points until you restart it.
+- Stop cannot take back a click or key that Windows already has, or what an app does because of it.
 - In a program that does not tell Windows about its controls, such as a game, it can only go by the picture.
 - It has been tried on one PC, with Windows 11 and one screen at 100 %.
 

@@ -13,6 +13,8 @@ import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import wait as wait_for
+from dataclasses import dataclass
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any
@@ -24,7 +26,7 @@ from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 from wingsuit import cli, config, link, theme, win32
 from wingsuit.bar import Bar, Question
 from wingsuit.config import SHORTCUTS
-from wingsuit.engine import Engine, Mark
+from wingsuit.engine import STOPPED, Engine, Mark
 from wingsuit.freehand import Freehand, FreehandError
 from wingsuit.overlay import Overlay
 from wingsuit.voice import Ear, Mouth, VoiceError
@@ -49,37 +51,45 @@ def first_message(settings: dict[str, Any]) -> str:
     return "\n\n".join([*parts, READY])
 
 
-class Stage(QObject):
-    """What the engine shows. It calls from its own threads; these signals bring each call to the windows' thread."""
+@dataclass(eq=False)
+class Take:
+    """One time that the person talks, from the microphone to the words."""
+    stops: int  # how often they had pressed stop when they began
 
-    marked = Signal(object)
-    cleared = Signal()
-    spoke = Signal(str, bool)
-    did = Signal(str)
-    handed = Signal(bool)
-    in_the_way = Signal(object, object)
-    asked = Signal(object)
+
+class Stage(QObject):
+    """What the engine shows. It calls from its own threads; these signals bring each call to the windows' thread. The
+    last value of each is the count of stops when its command began: a stop can overtake a signal on its way."""
+
+    marked = Signal(object, int)
+    cleared = Signal(int)
+    spoke = Signal(str, bool, int)
+    did = Signal(str, int)
+    handed = Signal(bool, int)
+    in_the_way = Signal(object, object, int)
+    asked = Signal(object, int)
     dropped = Signal(object)
 
     def __init__(self, bar: Bar) -> None:
         super().__init__()
         self.bar = bar
         self.talking = False  # the person says something, or it is being written down
+        self.began: Callable[[], int] = lambda: 0
 
     def show(self, mark: Mark) -> None:
-        self.marked.emit(mark)
+        self.marked.emit(mark, self.began())
 
     def clear(self) -> None:
-        self.cleared.emit()
+        self.cleared.emit(self.began())
 
     def say(self, text: str, aloud: bool) -> None:
-        self.spoke.emit(text, aloud)
+        self.spoke.emit(text, aloud, self.began())
 
     def doing(self, text: str) -> None:
-        self.did.emit(text)
+        self.did.emit(text, self.began())
 
     def person(self, busy: bool) -> None:
-        self.handed.emit(busy)
+        self.handed.emit(busy, self.began())
 
     def typing(self) -> bool:
         return self.bar.typing or self.talking
@@ -87,12 +97,12 @@ class Stage(QObject):
     def make_way(self, rect: Rect) -> None:
         if self.bar.covers(rect):
             moved = threading.Event()
-            self.in_the_way.emit(rect, moved)
+            self.in_the_way.emit(rect, moved, self.began())
             moved.wait(0.6)
 
     def ask(self, question: str, detail: str, halted: Callable[[], bool]) -> str:
         asked = Question(question, detail)
-        self.asked.emit(asked)
+        self.asked.emit(asked, self.began())
         end = time.monotonic() + ASK_S
         while not asked.done.wait(0.1):
             if halted() or time.monotonic() > end:
@@ -102,12 +112,12 @@ class Stage(QObject):
 
 
 class App(QObject):
-    event = Signal(object, dict)  # the conversation, and what happened in it
+    event = Signal(object, dict, int)  # the conversation, what happened in it, and which turn it belongs to
     pointer = Signal(int, int)
-    failed = Signal(str, str)  # the message that was not sent, and why
-    heard = Signal(str, str)  # what was said, or what went wrong
+    failed = Signal(int, str, str)  # the stops before it was written, the message that was not sent, and why
+    heard = Signal(object, str, str)  # the take, what was said, or what went wrong
     level = Signal(float)
-    note = Signal(str)
+    note = Signal(object, str)
     hotkey = Signal(bool)
     esc_twice = Signal()
     wanted = Signal(str)
@@ -119,8 +129,9 @@ class App(QObject):
         self.settings = config.load()
         self.bar = Bar()
         self.stage = Stage(self.bar)
-        self.watcher = Watcher(self.esc_twice.emit, self.hotkey.emit, [self.settings["shortcut"], *SHORTCUTS])
+        self.watcher = Watcher(self.on_esc_twice, self.hotkey.emit, [self.settings["shortcut"], *SHORTCUTS])
         self.engine = Engine(self.stage, self.watcher, self.settings)
+        self.stage.began = self.engine.began
         self.overlay = Overlay(self.engine.where, self.settings["recordable"])
         self.engine.hands.on_move = self.pointer.emit
         self.freehand = self.conversation()
@@ -133,9 +144,13 @@ class App(QObject):
         self.live = False  # and has begun with it: anything earlier belongs to a turn that was stopped
         self.unread: list[str] = []  # sent while it worked, and not with the model yet
         self.engine.unread = lambda session: bool(self.unread) and session == self.freehand.session
-        self.stops = 0  # a message written before a stop is not sent after it
+        self.turn = 0  # the count of stops when Freehand's turn began: what an older turn says or does is ignored
+        self.ending: list[Freehand] = []  # left while they still worked: their commands are refused until they end
+        self.interrupting: threading.Thread | None = None
         self.named = False
         self.listening = False
+        self.take: Take | None = None  # the latest, until its words are here
+        self.held: Take | None = None  # the one that ends when the shortcut is let go
         self.answer_so_far, self.new_text = "", True
         self.last_visit = 0.0
         self.settings_window: Any = None
@@ -144,16 +159,23 @@ class App(QObject):
         self.watcher.ready.wait(3)
         self.bar.recordable = self.settings["recordable"]
         self.describe()
+        if self.watcher.problem:
+            log.error("The person cannot be noticed: %s", self.watcher.problem)
+            self.bar.reply("Wingsuit cannot notice when you take over or press Esc twice, so it will not use the mouse "
+                           f"or keyboard: {self.watcher.problem}. Restart Wingsuit to try again.")
+            self.bar.open(focus=False)
 
     def _connect(self) -> None:
         bar, stage = self.bar, self.stage
-        stage.marked.connect(self.overlay.show)
-        stage.cleared.connect(self.overlay.clear)
-        stage.spoke.connect(self.say)
-        stage.did.connect(self.doing)
-        stage.handed.connect(lambda busy: self.doing("You have the mouse. I go on when you pause." if busy else "Going on"))
-        stage.in_the_way.connect(lambda rect, moved: (bar.dodge(rect), moved.set()))
-        stage.asked.connect(self.ask)
+        stage.marked.connect(self.unless_stopped(self.overlay.show))
+        stage.cleared.connect(self.unless_stopped(self.overlay.clear))
+        stage.spoke.connect(self.unless_stopped(self.say))
+        stage.did.connect(self.unless_stopped(self.doing))
+        stage.handed.connect(self.unless_stopped(
+            lambda busy: self.doing("You have the mouse. I go on when you pause." if busy else "Going on")))
+        stage.in_the_way.connect(self.unless_stopped(lambda rect, moved: (bar.dodge(rect), moved.set())))
+        stage.asked.connect(lambda question, stops: self.ask(question) if stops == self.engine.stops
+                            else question.settle("late"))
         stage.dropped.connect(bar.withdraw)
         bar.sent.connect(self.send)
         bar.stopped.connect(self.stop)
@@ -167,13 +189,13 @@ class App(QObject):
         self.failed.connect(self.on_failed)
         self.heard.connect(self.on_heard)
         self.level.connect(bar.hear)
-        self.note.connect(bar.listen)
+        self.note.connect(lambda take, state: bar.listen(state) if take is self.take else None)
         self.hotkey.connect(self.on_hotkey)
-        self.esc_twice.connect(self.on_esc_twice)
+        self.esc_twice.connect(self.stop)
         self.wanted.connect(self.on_wanted)
         self.visited.connect(self.on_visit)
         self.hold = QTimer(self, singleShot=True, interval=TAP_MS)
-        self.hold.timeout.connect(self.listen)
+        self.hold.timeout.connect(self.on_held)
         self.quiet = QTimer(self, singleShot=True, interval=QUIET_AFTER_MS)
         self.quiet.timeout.connect(self.leave)
         front = QTimer(self, interval=150)
@@ -190,6 +212,12 @@ class App(QObject):
         self.tray.activated.connect(lambda why: self.toggle() if why == QSystemTrayIcon.ActivationReason.Trigger else None)
         self.tray.show()
 
+    def unless_stopped(self, show: Callable[..., Any]) -> Callable[..., None]:
+        def slot(*args: Any) -> None:
+            if args[-1] == self.engine.stops:
+                show(*args[:-1])
+        return slot
+
     # ---- commands from outside ----------------------------------------------------------------------------------------
     def answer(self, request: dict[str, Any], gone: Callable[[], bool]) -> dict[str, Any]:
         """A `wingsuit` command, from the conversation in the bar or from any other. Runs in its own thread."""
@@ -197,6 +225,9 @@ class App(QObject):
             self.wanted.emit(what)
             return {"ok": True, "text": ""}
         session = Path(request.get("session") or "").name
+        if session and (any(old.session == session for old in list(self.ending))
+                        or (session == self.freehand.session and self.turn != self.engine.stops)):
+            return {"ok": False, "text": STOPPED}  # its turn was stopped, and has not noticed yet
         if session != self.freehand.session or not session:
             self.last_visit = time.monotonic()
             self.visited.emit()
@@ -212,6 +243,8 @@ class App(QObject):
     def on_wanted(self, what: str) -> None:
         if what == "quit":
             self.engine.stop()
+            self.mouth.say("")
+            self.hush()
             self.overlay.clear()
             self.tray.hide()
             QApplication.quit()
@@ -268,7 +301,8 @@ class App(QObject):
 
     # ---- the conversation ---------------------------------------------------------------------------------------------
     def conversation(self) -> Freehand:
-        return Freehand(config.home() / "workspace", self.event.emit)
+        # The turn is read when the event comes in: by the time it is shown, another one may have begun.
+        return Freehand(config.home() / "workspace", lambda who, event: self.event.emit(who, event, self.turn))
 
     def warm(self) -> Future[str]:
         """Have a conversation ready, so that the first message does not wait for one to start."""
@@ -278,9 +312,14 @@ class App(QObject):
         return self.starting
 
     def new(self) -> None:
+        old = self.freehand
+        if old.idle.is_set():
+            old.close()
+        else:
+            self.ending.append(old)
         self.end_turn()
-        self.freehand.close()
         self.freehand, self.starting, self.named = self.conversation(), None, False
+        self.turn = self.engine.stops
         self.engine.resume()
         self.overlay.clear()
         self.bar.heard.hide()
@@ -304,24 +343,32 @@ class App(QObject):
             self.overlay.clear()
         if self.bar.isActiveWindow() and self.engine.last_front:
             win32.activate(self.engine.last_front)
-        self.post.submit(self._send, self.freehand, self.warm(), words, steering, self.stops)
+        self.post.submit(self._send, self.freehand, self.warm(), words, steering, self.engine.stops)
 
     def _send(self, freehand: Freehand, starting: Future[str], words: str, steering: bool, stops: int) -> None:
         try:
-            session = starting.result(200)
+            self._wait(lambda s: wait_for([starting], s).done, 200, stops)
+            if stops != self.engine.stops:
+                return
+            session = starting.result(0)
             text, pictures = words, []
             if not steering:
-                freehand.idle.wait(20)  # a turn that was just stopped takes a moment to end
+                if ending := self.interrupting:  # arriving late, it would stop this message instead
+                    self._wait(lambda s: ending.join(s) or not ending.is_alive(), 20, stops)
+                self._wait(freehand.idle.wait, 20, stops)  # a turn that was just stopped takes a moment to end
+                if stops != self.engine.stops:
+                    return
                 seen = self.engine.run(["look", "--picture"] if self.settings["picture"] else ["look"], session)
                 text = f"{words}\n\n<screen>\n{seen.text}\n</screen>"
                 pictures = [seen.picture.data] if seen.picture else []
-            if stops != self.stops:
+            if stops != self.engine.stops:
                 return
-            if steering:
+            self.turn = stops
+            if steering or not freehand.idle.is_set():  # then what was stopped still runs, and must read this first
                 self.unread.append(words)
             if freehand.send(text, pictures) == "started":  # the turn it was meant for had just ended
                 self.was_read(words)
-            if stops != self.stops:
+            if stops != self.engine.stops:
                 self.was_read(words)
                 freehand.interrupt()
             elif not self.named:
@@ -331,23 +378,39 @@ class App(QObject):
             self.was_read(words)
             if not isinstance(exc, FreehandError):
                 log.exception("A message was not sent")
-            if stops == self.stops:
-                self.failed.emit(words, str(exc) if isinstance(exc, FreehandError) else
+            if stops == self.engine.stops:
+                self.failed.emit(stops, words, str(exc) if isinstance(exc, FreehandError) else
                                  f"Something went wrong in Wingsuit: {type(exc).__name__}: {exc}")
+
+    def _wait(self, done: Callable[[float], Any], seconds: float, stops: int) -> None:
+        """Until *done*, but no longer than the message is still wanted."""
+        end = time.monotonic() + seconds
+        while not done(0.1) and stops == self.engine.stops and time.monotonic() < end:
+            pass
 
     def was_read(self, words: str) -> None:
         with contextlib.suppress(ValueError):
             self.unread.remove(words)
 
-    def on_failed(self, words: str, why: str) -> None:
+    def on_failed(self, stops: int, words: str, why: str) -> None:
+        if stops != self.engine.stops:
+            return
+        self.turn = stops
         self.busy = self.live = False
         self.bar.rest()
         self.bar.reply(why)
         self.bar.give_back(words)
         self.bar.open(focus=False)
 
-    def on_event(self, freehand: Freehand, event: dict[str, Any]) -> None:
+    def on_event(self, freehand: Freehand, event: dict[str, Any], turn: int) -> None:
+        over = event["type"] == "idle" or (event["type"] == "hello" and not (event.get("state") or {}).get("busy", True))
         if freehand is not self.freehand:
+            if over:
+                self.let_go(freehand)
+            return
+        if turn != self.engine.stops:
+            if over and not self.busy and not self.engine.halt.is_set():
+                self.turn = self.engine.stops  # allowed again meanwhile, and only now has the stopped turn ended
             return
         if event["type"] == "user" and not self.engine.halt.is_set():
             if not self.busy:  # it was written in Freehand's own window
@@ -358,7 +421,7 @@ class App(QObject):
         if not (self.busy and self.live):
             return
         match event["type"]:
-            case "hello" if not (event.get("state") or {}).get("busy", True):
+            case "hello" if over:
                 self.finished()  # it ended while the connection was down
             case "model_call":
                 self.new_text = True
@@ -387,9 +450,13 @@ class App(QObject):
 
     # ---- stopping -----------------------------------------------------------------------------------------------------
     def on_esc_twice(self) -> None:
-        """Esc twice means many things in other apps, so it counts only while there is something to stop."""
-        if self.busy or self.overlay.drawn or self.engine.running() or time.monotonic() - self.last_visit < 60:
-            self.stop()
+        """Esc twice means many things in other apps, so it counts only while there is something to stop. Runs in the
+        watcher's thread, and stops the hands and the microphone there: the windows may be busy drawing."""
+        if (self.busy or self.stage.talking or self.overlay.drawn or self.engine.running()
+                or time.monotonic() - self.last_visit < 60):
+            self.engine.stop()
+            self.ear.drop()
+            self.esc_twice.emit()
 
     def stop(self) -> None:
         self.engine.stop()
@@ -403,19 +470,33 @@ class App(QObject):
 
     def end_turn(self) -> None:
         """Stop Freehand's work here, and drop what has not been sent to it yet."""
-        self.stops += 1
-        if self.busy:
-            self.pool.submit(self._interrupt, self.freehand)
+        self.engine.stop()
+        self.hush()
+        if self.busy:  # in a thread of its own, as those of the pool may all wait for something
+            self.interrupting = threading.Thread(target=self._interrupt, args=(self.freehand, self.interrupting),
+                                                 name="wingsuit-interrupt", daemon=True)
+            self.interrupting.start()
         self.busy = self.live = False
         self.unread.clear()
 
-    def _interrupt(self, freehand: Freehand) -> None:
+    def _interrupt(self, freehand: Freehand, before: threading.Thread | None) -> None:
+        if before:
+            before.join()
         try:
             freehand.interrupt()
         except FreehandError:
             log.exception("Freehand was not stopped")
+        if freehand.idle.is_set():
+            self.let_go(freehand)
+
+    def let_go(self, freehand: Freehand) -> None:
+        with contextlib.suppress(ValueError):
+            self.ending.remove(freehand)
+            freehand.close()
 
     def allow(self) -> None:
+        if self.freehand.idle.is_set():  # else what was stopped would go on
+            self.turn = self.engine.stops
         self.engine.resume()
         self.bar.rest()
 
@@ -427,27 +508,50 @@ class App(QObject):
         elif self.hold.isActive():
             self.hold.stop()
             self.toggle()
-        elif self.listening:
+        elif self.listening and self.held is self.take:
             self.write_down()
+
+    def on_held(self) -> None:
+        self.listen()
+        self.held = self.take
 
     def talk(self) -> None:
         self.write_down() if self.listening else self.listen()
 
+    def hush(self) -> None:
+        """Stop listening, and forget what was said and is not written down yet."""
+        self.hold.stop()
+        self.ear.drop()
+        if self.take:  # its thread may be downloading or writing down for minutes: the next take gets another
+            self.voice.shutdown(wait=False, cancel_futures=True)
+            self.voice = ThreadPoolExecutor(1, "wingsuit-ear")
+            self.bar.listen("")
+        self.take = self.held = None
+        self.listening = self.stage.talking = False
+
+    def fresh(self, take: Take) -> bool:
+        return take.stops == self.engine.stops
+
     def listen(self) -> None:
+        if self.listening:
+            return
+        self.take = Take(self.engine.stops)
         self.listening = self.stage.talking = True
         self.mouth.say("")
         self.bar.open(focus=False)
         self.bar.listen("listening")
         self.warm()
-        self.voice.submit(self._listen)
+        self.voice.submit(self._listen, self.take)
 
-    def _listen(self) -> None:
+    def _listen(self, take: Take) -> None:
         try:
-            self.ear.start(self.settings["microphone"])
+            if self.fresh(take):
+                self.ear.start(self.settings["microphone"], lambda: self.fresh(take))
         except VoiceError as exc:
-            self.heard.emit("", str(exc))
+            self.heard.emit(take, "", str(exc))
         else:
-            self.pool.submit(self._get_ready_to_write)
+            if self.fresh(take):
+                self.pool.submit(self._get_ready_to_write)
 
     def _get_ready_to_write(self) -> None:
         """While the person still talks, so that the first words after a start do not wait for the speech model."""
@@ -457,28 +561,35 @@ class App(QObject):
     def write_down(self) -> None:
         self.listening = False
         self.bar.listen("Writing down what you said…")
-        self.voice.submit(self._write_down)
+        self.voice.submit(self._write_down, self.take)
 
-    def _write_down(self) -> None:
+    def _write_down(self, take: Take) -> None:
         try:
-            sound = self.ear.stop()
-            self.ear.load(self.settings["voice_model"], self.note.emit)
-            words = self.ear.write(sound)
-            self.heard.emit(words, "" if words else "I heard nothing. Hold the shortcut while you talk.")
+            sound = self.ear.stop(lambda: self.fresh(take))
+            if self.fresh(take):
+                self.ear.load(self.settings["voice_model"], lambda state: self.note.emit(take, state))
+            if self.fresh(take):
+                words = self.ear.write(sound)
+                self.heard.emit(take, words, "" if words else "I heard nothing. Hold the shortcut while you talk.")
         except VoiceError as exc:
-            self.heard.emit("", str(exc))
+            self.heard.emit(take, "", str(exc))
         except Exception as exc:
             log.exception("Speech was not turned into text")
-            self.heard.emit("", f"That could not be turned into text: {exc}")
+            self.heard.emit(take, "", f"That could not be turned into text: {exc}")
 
-    def on_heard(self, words: str, problem: str) -> None:
-        self.listening = False
-        self.bar.listen("")
+    def on_heard(self, take: Take, words: str, problem: str) -> None:
+        if not self.fresh(take):
+            return
+        latest = take is self.take  # else the person is already saying the next thing
+        if latest:
+            self.take, self.listening = None, False
+            self.bar.listen("")
         if words:
             self.send(words)
-        elif problem:
+        elif problem and latest:
             self.bar.reply(problem)
-        self.stage.talking = False
+        if latest:
+            self.stage.talking = False
 
     # ---- settings -----------------------------------------------------------------------------------------------------
     def open_settings(self) -> None:

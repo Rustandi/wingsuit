@@ -27,6 +27,7 @@ PERSON_LIMIT_S = 90
 DOUBLE_CLICK_S = win32.user32.GetDoubleClickTime() / 1000
 LINES = 150
 POINT = re.compile(r"(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)")
+STOPPED = "The person pressed stop. Do nothing more on the screen until they ask you to."
 POPUPS = {"#32768", "Xaml_WindowedPopupClass", "ComboLBox"}
 
 
@@ -218,6 +219,9 @@ class Engine:
         self.last_front = 0
         self.clients: dict[str, Client] = {}
         self.halt = threading.Event()
+        self.stops = 0  # what began before the latest stop stays stopped, also once the person allows new work
+        self._counting = threading.Lock()
+        self._run = threading.local()  # for the command in this thread: the count of stops when it came in
         self._turn = threading.Lock()
         self.unread: Callable[[str], bool] = lambda client_id: False  # is there News for this conversation?
         self._who = ""  # the conversation whose command runs
@@ -228,7 +232,17 @@ class Engine:
 
     # ---- the person comes first --------------------------------------------------------------------------------------
     def stop(self) -> None:
+        """Waits for nothing, so any thread may call it, and more than once."""
         self.halt.set()
+        with self._counting:
+            self.stops += 1
+
+    def began(self) -> int:
+        """The count of stops when the command in this thread came in."""
+        return getattr(self._run, "stops", self.stops)
+
+    def stopped(self) -> bool:
+        return self.halt.is_set() or self.began() != self.stops
 
     def resume(self) -> None:
         self.halt.clear()
@@ -237,11 +251,11 @@ class Engine:
         return self._turn.locked()
 
     def halted(self) -> bool:
-        return self.halt.is_set() or self._gone()
+        return self.stopped() or self._gone()
 
     def alive(self) -> None:
-        if self.halt.is_set():
-            raise Stopped("The person pressed stop. Do nothing more on the screen until they ask you to.")
+        if self.stopped():
+            raise Stopped(STOPPED)
         if self._gone():
             raise Stopped("This command was cancelled.")
 
@@ -251,8 +265,15 @@ class Engine:
         if self.unread(self._who):
             raise News
 
+    def watched(self) -> None:
+        """Without the watcher nobody could take over or press Esc twice, so nothing may be moved or typed."""
+        if self.watcher.problem:
+            raise Refused(f"Wingsuit cannot notice the person taking over, so it does not use the mouse or keyboard: "
+                          f"{self.watcher.problem}. It can still look and point. Ask the person to restart Wingsuit.")
+
     def gate(self) -> None:
         self.alive()
+        self.watched()
         if self.watcher.idle_for() < RESUME_AFTER_S:
             raise TakenOver
 
@@ -495,6 +516,7 @@ class Engine:
 
     # ---- running ----------------------------------------------------------------------------------------------------
     def run(self, argv: list[str], client_id: str = "", gone: Callable[[], bool] = lambda: False) -> Reply:
+        self._run.stops = self.stops  # before it waits for its turn: a stop meanwhile is meant for it too
         client = self.clients.setdefault(client_id, Client())
         locked = False
         try:
@@ -542,6 +564,7 @@ class Engine:
         if self.settings["mode"] == "show":
             raise Refused("The person set Wingsuit to only show things. Use point, circle or write to show them what "
                           "to do instead.")
+        self.watched()
         self.stage.doing(doing)
 
     # ---- see --------------------------------------------------------------------------------------------------------
@@ -636,6 +659,7 @@ class Engine:
                 checked = True
             self.reach(spot)
             plain_click = not (a.right or a.middle or a.double or hold)
+            self.alive()  # a quiet press does not pass the gate of the hands
             if a.quiet and plain_click and spot.control and self.reader.press(spot.control):
                 return
             self.unhurried(spot)
@@ -861,6 +885,7 @@ class Engine:
         return Reply("Cleared the drawings.")
 
     def do_say(self, client: Client, a: Any) -> Reply:
+        self.alive()
         self.stage.say(" ".join(a.text), a.aloud)
         return Reply("Shown.")
 
