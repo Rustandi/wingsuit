@@ -21,7 +21,7 @@ from PySide6.QtWidgets import (
 )
 
 from wingsuit import theme
-from wingsuit.config import MODES, PACES, SHORTCUTS
+from wingsuit.config import MODES, PACES, SCOPES, SHORTCUTS
 from wingsuit.inputs import BadKey, parse_chord
 from wingsuit.voice import SIZES, microphones
 
@@ -91,13 +91,16 @@ class Settings(QDialog):
         self.shortcut = self._choice(form, "Shortcut", SHORTCUTS, settings["shortcut"], free=True)
         self._hint(form, "Tap it to open the bar. Hold it to talk, let go to send.")
         self.mode = self._choice(form, "It may act", list(MODES), settings["mode"], names=list(MODES.values()))
+        self.scope = self._choice(form, "It may see", list(SCOPES), settings["scope"], names=list(SCOPES.values()))
+        self._scope = self.scope.currentData()
+        self._hint(form, "Whatever it sees goes to your model's provider and stays in Freehand's session. Controls only "
+                         "still sends their names, text and values. This limits Wingsuit, not Freehand's own shell.")
         self.pace = self._choice(form, "Mouse pace", list(PACES), settings["pace"], names=[p.capitalize() for p in PACES])
         self.model = self._choice(form, "Model", [settings["model"]] if settings["model"] else [], settings["model"],
                                   free=True)
         self.model.lineEdit().setPlaceholderText("Freehand's own default")
         self.effort = self._choice(form, "Thinking", EFFORTS, settings["effort"])
         self._hint(form, "Less thinking answers faster. A new model or effort starts a new conversation.")
-        self.picture = self._check(form, "Send a picture of the active window with each message", settings["picture"])
         self.speak = self._check(form, "Read replies aloud", settings["speak"])
         self.recordable = self._check(form, "Show the bar and drawings in screenshots and recordings",
                                       settings["recordable"])
@@ -181,10 +184,13 @@ class Settings(QDialog):
             self.problem.setText(str(exc))
             self.problem.show()
             return
+        # Left alone here, it may have been changed in the bar meanwhile, and must not come back.
+        scope = {} if self.scope.currentData() == self._scope else {"scope": self.scope.currentData()}
         self.saved.emit({
+            **scope,
             "shortcut": shortcut, "mode": self.mode.currentData(), "pace": self.pace.currentData(),
             "model": self.model.currentText().strip(), "effort": self.effort.currentData(),
-            "picture": self.picture.isChecked(), "speak": self.speak.isChecked(),
+            "speak": self.speak.isChecked(),
             "recordable": self.recordable.isChecked(), "voice_model": self.voice_model.currentData(),
             "microphone": self.microphone.currentData(), "instructions": self.instructions.toPlainText().strip(),
             "private": [line.strip() for line in self.private.toPlainText().splitlines() if line.strip()],

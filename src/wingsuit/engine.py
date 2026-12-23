@@ -21,6 +21,7 @@ from wingsuit.capture import Picture
 from wingsuit.config import PACES
 from wingsuit.inputs import ENTER, SHIFT, BadKey, Hands, modifiers_down, parse_chord
 from wingsuit.observe import Display, Observation, Outside, Place, Scene, Stale
+from wingsuit.policy import BLIND, Policy
 from wingsuit.uia import Control, Reader, Unreadable, shorten
 from wingsuit.win32 import Rect, Window
 
@@ -76,6 +77,7 @@ class Reply:
     text: str
     picture: Picture | None = None
     ok: bool = True
+    display: bool = False  # the picture shows more than one window
 
 
 @dataclass
@@ -236,6 +238,28 @@ class Engine:
         self._observed = itertools.count(1)
         self._clicked = (0.0, (0, 0), 0)  # when, where and in which window it clicked last
 
+    # ---- what the person allows -------------------------------------------------------------------------------------
+    @property
+    def policy(self) -> Policy:
+        """Made anew each time: the person may change their mind while a command runs."""
+        return Policy.of(self.settings)
+
+    def insist(self, against: str) -> None:
+        if against:
+            raise Refused(against)
+
+    def settings_changed(self) -> None:
+        """Forget what may not be known any more."""
+        policy = self.policy
+        for client in list(self.clients.values()):
+            if client.seen and not policy.pictures(display=not client.seen.hwnd):
+                self.forget(client, "The person has changed what Wingsuit may see.")
+            hwnds = {c.hwnd for c in list(client.controls.values())} | {client.hwnd}
+            gone = {h for h in hwnds if not policy.sees or ((w := win32.window(h)) and self.is_private(w))}
+            if gone:
+                client.controls = {n: c for n, c in list(client.controls.items()) if c.hwnd not in gone}
+                client.lines = {}
+
     # ---- the person comes first --------------------------------------------------------------------------------------
     def stop(self) -> None:
         """Waits for nothing, so any thread may call it, and more than once."""
@@ -279,6 +303,7 @@ class Engine:
 
     def gate(self) -> None:
         self.alive()
+        self.insist(self.policy.against_acting())
         self.watched()
         if self.watcher.idle_for() < RESUME_AFTER_S:
             raise TakenOver
@@ -328,6 +353,7 @@ class Engine:
             self.last_front = win32.root(hwnd)
 
     def front(self) -> Window:
+        self.insist(self.policy.against_seeing())
         self.note_front()
         w = win32.window(self.last_front)
         if w is None or w.minimized:
@@ -339,6 +365,7 @@ class Engine:
     def hold_front(self) -> Window:
         """The active window, brought back in front when the bar has the keyboard."""
         w = self.front()
+        self.refuse_private(w)
         if win32.out_of_reach(w.pid):
             raise Refused(f'"{w.title}" runs as administrator, and Windows blocks input to it from Wingsuit. '
                           "Ask the person to do this step.")
@@ -347,26 +374,39 @@ class Engine:
         return w
 
     def is_private(self, w: Window) -> bool:
-        return any(p.casefold() in f"{w.title} {w.exe}".casefold() for p in self.settings["private"] if p)
+        policy = self.policy
+        if policy.hides(w.title, w.exe):
+            return True
+        above = win32.owner(w.hwnd)  # a menu or dialog often has no name of its own
+        owner = win32.window(above) if above != w.hwnd else None
+        return bool(owner and policy.hides(owner.title, owner.exe))
 
     def refuse_private(self, w: Window) -> None:
         if self.is_private(w):
-            raise Refused(f"The person keeps {w.exe} private: Wingsuit does not read, show or control it.")
+            raise Refused("The person keeps that window private: Wingsuit does not read, show or control it.")
+
+    def called(self, w: Window) -> str:
+        return "a private window" if self.is_private(w) else shorten(w.title or w.exe)
 
     def scope(self, w: Window) -> list[int]:
-        """The window, and in front of it the menus and drop-downs it has open."""
+        """The window, and in front of it the menus and drop-downs it has open. Not what is private, such as the window
+        of a password manager that belongs to a browser."""
         above = []
         for other in win32.windows(untitled=True):
             if other.hwnd == w.hwnd:
                 break
-            if not other.minimized and (other.cls in POPUPS or win32.owner(other.hwnd) == w.hwnd
-                                        or (other.pid == w.pid and (not other.title or win32.is_popup(other.hwnd)))):
+            belongs = not other.minimized and (
+                other.cls in POPUPS or win32.owner(other.hwnd) == w.hwnd
+                or (other.pid == w.pid and (not other.title or win32.is_popup(other.hwnd))))
+            if belongs and not self.is_private(other):
                 above.append(other.hwnd)
         return [*above, w.hwnd]
 
     def window_named(self, text: str) -> Window | None:
         want, best = plain(text), None
         for w in win32.windows():
+            if self.is_private(w):
+                continue
             title, exe = plain(w.title), plain(PureWindowsPath(w.exe).stem)
             rank = (0 if want in (title, exe) else 1 if title.startswith(want) or title.endswith(want)
                     else 2 if want and want in title else None)
@@ -375,16 +415,26 @@ class Engine:
         return best[1] if best else None
 
     # ---- controls ---------------------------------------------------------------------------------------------------
+    def wake(self, w: Window) -> None:
+        """Browsers and Electron apps build their list only once somebody asks for it."""
+        if w.hwnd in self._awake or not w.cls.startswith("Chrome_WidgetWin"):
+            return
+        self._awake.add(w.hwnd)
+        count = len(self.reader.controls([w.hwnd]))
+        for _ in range(5):
+            time.sleep(0.25)
+            before, count = count, len(self.reader.controls([w.hwnd]))
+            if count <= before and count > 12:
+                return
+
     def listing(self, client: Client, w: Window, everything: bool = False) -> list[Control]:
+        self.insist(self.policy.against_seeing())
         self.refuse_private(w)
+        self.wake(w)
         found = self.reader.controls(self.scope(w), everything)
-        if w.hwnd not in self._awake and w.cls.startswith("Chrome_WidgetWin"):
-            self._awake.add(w.hwnd)
-            for _ in range(5):  # browsers and Electron apps build their list only once somebody asks for it
-                time.sleep(0.25)
-                before, found = len(found), self.reader.controls(self.scope(w), everything)
-                if len(found) <= before and len(found) > 12:
-                    break
+        for c in found:
+            if c.password:
+                c.value = ""
         # Qt lists what is in an open drop-down twice: in the window of the drop-down, which comes first, and in its own.
         found = list({c.key or (c.role, c.name, c.rect): c for c in reversed(found)}.values())[::-1]
         client.number(found)
@@ -424,7 +474,11 @@ class Engine:
 
     def seen(self, client: Client) -> Observation:
         if client.seen is None:
+            self.insist(self.policy.against_picture(display=False))  # else it would be told to take one
             raise Refused(client.unseen)
+        if against := self.policy.against_picture(display=not client.seen.hwnd):
+            self.forget(client, "The person has changed what Wingsuit may see.")
+            raise Refused(against)
         return client.seen
 
     def forget(self, client: Client, why: str) -> Refused:
@@ -447,9 +501,17 @@ class Engine:
                 raise Refused(f"{target} {exc}") from None
             except Stale as exc:
                 raise self.forget(client, str(exc)) from None
+            for hwnd in (seen.hwnd, win32.under(*point)):
+                if w := win32.window(hwnd):
+                    self.refuse_private(w)
             return Spot(point, target, hwnd=seen.hwnd)
+        return self.at_control(client, self.control(client, target))
+
+    def control(self, client: Client, target: str) -> Control:
+        """The control that a number or a name means, in view or not."""
+        target = target.strip()
         if target.isdigit():
-            return self.at_control(client, self.numbered(client, int(target)))
+            return self.numbered(client, int(target))
         w = self.front()
         found = self.listing(client, w)
         fits = matches(found, target)
@@ -463,12 +525,15 @@ class Engine:
         if len(fits) > 1:
             raise Refused(f'"{target}" could be any of these; use a number:\n'
                           + "\n".join(c.line() for c in fits[:12]))
-        return self.at_control(client, fits[0])
+        return fits[0]
 
     def numbered(self, client: Client, n: int) -> Control:
         known = client.controls.get(n)
         if known is None:
             raise Refused(f"There is no {n} in your lists. `look` gives the current numbers.")
+        self.insist(self.policy.against_seeing())
+        if there := win32.window(known.hwnd):
+            self.refuse_private(there)
         now = self.reader.refresh(known)
         if now is None or not (now.rect.w and now.rect.h):
             w = win32.window(known.hwnd)
@@ -483,7 +548,8 @@ class Engine:
         return now
 
     def at_control(self, client: Client, c: Control) -> Spot:
-        if c.offscreen and self.reader.bring_into_view(c):
+        guiding = self.policy.mode == "show"  # then the person does everything, scrolling included
+        if c.offscreen and not guiding and self.reader.bring_into_view(c):
             self.scrolled(win32.root(c.hwnd))
             w = win32.window(c.hwnd)
             capture.settle(w.rect if w else c.rect, 0.8)
@@ -491,7 +557,8 @@ class Engine:
         w = win32.window(c.hwnd)
         seen = c.rect.meet(w.rect) if w else c.rect
         if seen is None or c.offscreen:
-            raise Refused(f'{c.n} ("{c.name}") is scrolled out of view. Scroll to it first.')
+            raise Refused(f'{c.n} ("{c.name}") is scrolled out of view. '
+                          + ("Ask the person to scroll to it." if guiding else "Scroll to it first."))
         return Spot(knob(c, seen).center, c.name or f"{c.role} {c.n}", seen, c, c.hwnd)
 
     def cover(self, spot: Spot) -> int:
@@ -500,6 +567,8 @@ class Engine:
         w = win32.window(want)
         if top == want or w is None:
             return 0
+        if (above := win32.window(top)) and self.is_private(above):
+            return top
         if win32.same_app(top, want) or top in self.scope(w):  # a menu, a list or a dialog of the same app
             there = self.reader.at(*spot.point) if c else None
             if c is None or (there and (there.key == c.key or (c.name and there.name == c.name))):
@@ -532,7 +601,7 @@ class Engine:
                 win32.activate(want)
                 time.sleep(0.12)
         cover = win32.window(top)
-        raise Refused(f'"{spot.label}" is covered by {cover.title or cover.exe if cover else "another window"}.')
+        raise Refused(f'"{spot.label}" is covered by {self.called(cover) if cover else "another window"}.')
 
     def aim(self, spot: Spot) -> None:
         """Choose a point where the thing itself is. The middle of a row that is half scrolled away belongs to whatever
@@ -561,6 +630,8 @@ class Engine:
                 self._who, self._gone, self._shared = client_id, gone, False
                 self.hands.pace = PACES[self.settings["pace"]]
             reply = self.one(client, args)
+            if reply.picture and not self.policy.pictures(display=reply.display):
+                raise Refused(self.policy.against_picture(reply.display))
             if self._shared and locked:
                 reply.text += "\n(The person used the mouse or keyboard meanwhile, so the screen may have changed.)"
             return reply
@@ -575,6 +646,8 @@ class Engine:
     def one(self, client: Client, args: argparse.Namespace, last: bool = True) -> Reply:
         if args.command not in AT_ONCE:
             self.heed()
+        if args.command not in BLIND:
+            self.insist(self.policy.against_seeing())
         if args.command in DRAWING:
             return self.drawing(client, args)
         did = getattr(self, f"do_{args.command}")(client, args)
@@ -583,10 +656,14 @@ class Engine:
         return self.aftermath(client, did) if last else self.pause(did)
 
     def pause(self, did: str) -> Reply:
+        if not self.policy.sees:
+            return Reply(did)
         capture.settle(self.front().rect, 0.8)
         return Reply(did)
 
     def aftermath(self, client: Client, did: str) -> Reply:
+        if not self.policy.sees:
+            return Reply(f"{did}\n{self.policy.against_seeing()}")
         capture.settle(self.front().rect)
         w = self.front()  # not always the same one: a click can open or close a window
         if self.is_private(w):
@@ -594,14 +671,52 @@ class Engine:
         return Reply(f"{did}\n{self.report(client, w, self.listing(client, w))}")
 
     def acting(self, doing: str) -> None:
-        if self.settings["mode"] == "show":
-            raise Refused("The person set Wingsuit to only show things. Use point, circle or write to show them what "
-                          "to do instead.")
+        self.insist(self.policy.against_acting())
         self.watched()
         self.stage.doing(doing)
 
     # ---- see --------------------------------------------------------------------------------------------------------
+    def layers(self, hwnd: int, area: Rect) -> list[tuple[Rect, bool]]:
+        """Which parts of *area* a picture of that window, or for 0 of the display, may show. Back to front."""
+        stack = [w for w in win32.windows(untitled=True) if not w.minimized and w.rect.meet(area)]
+        private = {w.hwnd for w in stack if self.is_private(w)}
+        target = win32.window(hwnd)
+        if hwnd and (target is None or hwnd in private or all(w.hwnd != hwnd for w in stack)):
+            raise Refused("That window cannot be shown any more. `look` tells what is there.")
+        inside = (set(self.scope(target)) if target else {w.hwnd for w in stack}) - private
+        for w in stack:
+            if w.hwnd in inside:
+                self.wake(w)
+        secrets = self.reader.passwords([w.hwnd for w in stack if w.hwnd in inside])
+        if hwnd and secrets.get(hwnd) is None:
+            raise Refused("The app does not say whether it shows a password, so no picture was taken.")
+        layers = [] if hwnd else [(area, True)]
+        dark: list[tuple[Rect, bool]] = []
+        for w in reversed(stack):
+            if w.hwnd in private or (w.hwnd in inside and secrets.get(w.hwnd) is None):
+                dark.append((w.rect, False))
+                layers.append(dark[-1])
+            elif w.hwnd in inside:
+                layers.append((w.rect, True))
+                if win32.see_through(w.hwnd):
+                    layers += dark
+            elif not win32.click_through(w.hwnd):
+                layers.append((w.rect, False))
+        return layers + [(r.grow(2), False) for found in secrets.values() for r in found or ()]
+
+    def shoot(self, hwnd: int, area: Rect, marks: Any) -> Picture:
+        """A picture is only used when what must be hidden was in the same place before and after it."""
+        for _ in range(3):
+            layers = self.layers(hwnd, area)
+            picture = capture.take(area, marks=marks, layers=layers)
+            if self.layers(hwnd, area) == layers:
+                return picture
+            time.sleep(0.15)
+        raise Refused("Windows kept moving, so no picture was taken. Try again in a moment.")
+
     def do_look(self, client: Client, a: Any) -> Reply:
+        if a.picture or a.marks or a.screen or a.zoom:
+            self.insist(self.policy.against_picture(display=a.screen))
         w = self.front()
         found = self.listing(client, w)
         text = self.report(client, w, found, full=True, limit=3000 if a.all else LINES)
@@ -626,9 +741,8 @@ class Engine:
         else:
             for place in scene.places:
                 area = around(area, place.rect) if place.hwnd != hwnd else area
-        hide = [o.rect for o in win32.windows() if not o.minimized and self.is_private(o)]
         marks = [(c.n, c.rect) for c in found if c.active] if a.marks else ()
-        picture = capture.take(area, marks=marks, hide=hide)
+        picture = self.shoot(hwnd, area, marks)
         now, after = time.monotonic(), self.scene(hwnd)
         for other in list(self.clients.values()):
             if other.seen and other.seen.expired(now):
@@ -639,12 +753,15 @@ class Engine:
             client.seen = Observation(next(self._observed), self._who, hwnd, picture.size, picture.rect, scene, now)
         else:
             self.forget(client, "Windows moved while the picture was taken, so X,Y targets in it cannot be used.")
-        return Reply(text, picture)
+        return Reply(text, picture, display=not hwnd)
 
     def do_read(self, client: Client, a: Any) -> Reply:
         w = self.front()
         if a.target:
-            c = self.spot(client, " ".join(a.target)).control
+            target = " ".join(a.target)
+            c = self.spot(client, target).control if POINT.fullmatch(target.strip()) else self.control(client, target)
+            if c and c.password:
+                raise Refused("That is a password field. Wingsuit does not read it.")
             choices = [c] if c else []
         else:
             found = self.listing(client, w)
@@ -671,15 +788,19 @@ class Engine:
 
     def do_windows(self, client: Client, a: Any) -> Reply:
         front = self.front().hwnd
-        return Reply("\n".join(f'"{shorten(w.title)}" ({w.exe})' + (" [active]" if w.hwnd == front else "")
-                               + (" [minimized]" if w.minimized else "") + (" [private]" if self.is_private(w) else "")
+        return Reply("\n".join((self.called(w) if self.is_private(w) else f'"{shorten(w.title)}" ({w.exe})')
+                               + (" [active]" if w.hwnd == front else "") + (" [minimized]" if w.minimized else "")
                                for w in win32.windows()))
 
     def do_status(self, client: Client, a: Any) -> Reply:
         mode = {"ask": "asks the person before sending, paying or deleting", "show": "only shows, does not act",
                 "free": "acts without asking"}[self.settings["mode"]]
         stopped = " The person pressed stop: nothing runs until they allow it again." if self.halt.is_set() else ""
-        return Reply(f'Wingsuit {mode}. Active window: "{self.front().title}".{stopped}')
+        policy = self.policy
+        sees = {"none": "nothing of the screen", "controls": "the controls of the active window, no pictures",
+                "window": "the active window, pictures included", "display": "the whole screen"}[policy.scope]
+        front = f' Active window: "{self.called(self.front())}".' if policy.sees else ""
+        return Reply(f"Wingsuit {mode}. It may see {sees}.{front}{stopped}")
 
     # ---- do ---------------------------------------------------------------------------------------------------------
     def check_label(self, client: Client, spot: Spot, why: str) -> None:
@@ -710,6 +831,7 @@ class Engine:
             self.reach(spot)
             plain_click = not (a.right or a.middle or a.double or hold)
             self.alive()  # a quiet press does not pass the gate of the hands
+            self.insist(self.policy.against_acting())
             if a.quiet and plain_click and spot.control and self.reader.press(spot.control):
                 return
             self.unhurried(spot)
@@ -850,6 +972,8 @@ class Engine:
             end = self.spot(client, a.end)
             start = self.spot(client, a.start)  # again: finding the end may have scrolled it
             self.reach(start)
+            if (over := win32.window(win32.under(*end.point))):
+                self.refuse_private(over)
             self.hands.drag(start.point, end.point)
 
         self.drive(step)
@@ -858,6 +982,8 @@ class Engine:
     def do_open(self, client: Client, a: Any) -> str:
         name = " ".join(a.name).strip().strip('"')
         self.acting(f"Opening {shorten(name, 40)}")
+        if self.policy.hides(name):
+            raise Refused("The person keeps that app private: Wingsuit does not open it.")
         before = {w.hwnd for w in win32.windows()}
         if re.match(r"(https?://|ms-settings:|www\.)", name, re.IGNORECASE):
             os.startfile(f"https://{name}" if name.lower().startswith("www.") else name)
@@ -865,6 +991,8 @@ class Engine:
             os.startfile(name)
         else:
             app = self.apps.find(name)
+            if app and self.policy.hides(app.name):
+                raise Refused("The person keeps that app private: Wingsuit does not open it.")
             open_now = self.window_named(app.name if app else name) or self.window_named(name)
             if open_now and not a.new:
                 return self.bring(open_now, "was already open; it is in front now.")
@@ -919,7 +1047,7 @@ class Engine:
     def do_do(self, client: Client, a: Any) -> Reply:
         lines = [line.strip() for text in a.lines for line in text.splitlines() if line.strip()]
         done: list[str] = []
-        picture = None
+        picture, display = None, False
         for i, line in enumerate(lines):
             try:
                 args = PARSER.parse_args(split(line))
@@ -929,14 +1057,15 @@ class Engine:
             except (Refused, BadKey, Unreadable, OSError) as exc:
                 left = f" The {len(lines) - i - 1} after it were not run." if i < len(lines) - 1 else ""
                 done.append(f"Step {i + 1} failed ({line}): {exc}{left}")
-                if not isinstance(exc, Stopped):
+                if not isinstance(exc, Stopped) and self.policy.sees:
                     w = self.front()
                     if not self.is_private(w):
                         done.append(self.report(client, w, self.listing(client, w)))
                 raise Refused("\n".join(done)) from None
-            picture = reply.picture or picture
+            if reply.picture:
+                picture, display = reply.picture, reply.display
             done.append(reply.text)
-        return Reply("\n".join(done), picture)
+        return Reply("\n".join(done), picture, display=display)
 
     # ---- show -------------------------------------------------------------------------------------------------------
     def do_clear(self, client: Client, a: Any) -> Reply:
@@ -955,6 +1084,8 @@ class Engine:
             spot = self.spot(client, a.target)
             x, y = spot.point
             if spot.hwnd and self.cover(spot):
+                if self.policy.mode == "show":
+                    raise Refused(f'"{spot.label}" is covered by another window. Ask the person to bring it to the front.')
                 win32.activate(win32.root(spot.hwnd))
             rect = spot.rect or Rect(x - 14, y - 14, 28, 28)
             self.stage.make_way(rect)
@@ -987,7 +1118,7 @@ class Engine:
     def where(self, mark: Mark) -> Rect | None:
         """Where the thing a mark belongs to is now, or None when it is gone or out of sight."""
         w = win32.window(mark.hwnd)
-        if w is None or w.minimized or win32.cloaked(mark.hwnd):
+        if w is None or w.minimized or win32.cloaked(mark.hwnd) or not self.policy.sees or self.is_private(w):
             return None
         if mark.control is None:
             return w.rect
@@ -1000,6 +1131,7 @@ class Engine:
         looked = start
         while time.monotonic() - start < seconds:
             self.heed()
+            self.insist(self.policy.against_seeing())
             at, x, y = self.watcher.last_click
             if at > start and rect.grow(8).holds(x, y):
                 return True

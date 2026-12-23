@@ -97,6 +97,7 @@ class Reader:
         control = self.uia.CreatePropertyCondition(U.UIA_IsControlElementPropertyId, True)
         shown = self.uia.CreatePropertyCondition(U.UIA_IsOffscreenPropertyId, False)
         self.every, self.shown = control, self.uia.CreateAndCondition(control, shown)
+        self.secret = self.uia.CreatePropertyCondition(U.UIA_IsPasswordPropertyId, True)
         while True:
             job, fn, args = jobs.get()
             if not job.set_running_or_notify_cancel():
@@ -191,6 +192,22 @@ class Reader:
             return found
 
         return without_echoes(self.call(job, timeout=12.0))
+
+    def passwords(self, hwnds: Iterable[int]) -> dict[int, list[Rect] | None]:
+        """Where the password fields of these windows are; None for a window that does not say."""
+
+        def job() -> dict[int, list[Rect] | None]:
+            where: dict[int, list[Rect] | None] = {}
+            for hwnd in hwnds:
+                try:
+                    found = self.uia.ElementFromHandle(hwnd).FindAllBuildCache(self.U.TreeScope_Subtree, self.secret,
+                                                                              self.cache)
+                    where[hwnd] = [Rect.of(found.GetElement(i).CachedBoundingRectangle) for i in range(found.Length)]
+                except self.Error:
+                    where[hwnd] = None
+            return where
+
+        return self.call(job, timeout=12.0)
 
     def at(self, x: int, y: int) -> Control | None:
         def job() -> Control | None:

@@ -201,7 +201,7 @@ def test_letting_go_of_the_shortcut_is_reported(watcher):
 def test_hidden_parts_are_black_and_large_pictures_shrink(monkeypatch):
     monkeypatch.setattr(win32, "virtual_screen", lambda: Rect(0, 0, 4000, 2000))
     monkeypatch.setattr(capture, "grab", lambda rect: Image.new("RGB", (rect.w, rect.h), "white"))
-    picture = capture.take(Rect(0, 0, 4000, 2000), hide=[Rect(0, 0, 2000, 5000)])
+    picture = capture.take(Rect(0, 0, 4000, 2000), layers=[(Rect(0, 0, 4000, 2000), True), (Rect(0, 0, 2000, 5000), False)])
     import io
     image = Image.open(io.BytesIO(picture.data))
     assert image.size == picture.size == (1568, 784)
@@ -214,7 +214,8 @@ def test_settings_come_back_and_only_changes_are_written(monkeypatch, tmp_path):
     monkeypatch.setenv("WINGSUIT_HOME", str(tmp_path))
     assert config.load() == config.DEFAULTS
     config.save({**config.DEFAULTS, "effort": "medium"})
-    assert json.loads((tmp_path / "config.json").read_text(encoding="utf-8")) == {"effort": "medium"}
+    assert json.loads((tmp_path / "config.json").read_text(encoding="utf-8")) == {
+        "effort": "medium", "scope": "controls", "picture": False}
     assert config.load()["effort"] == "medium"
 
 

@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 MODES = {"ask": "Ask first", "show": "Only show me", "free": "Don't ask"}
+SCOPES = {"none": "Nothing", "controls": "Controls only", "window": "This window", "display": "Whole screen"}
 PACES = {"fast": 0.35, "balanced": 1.0, "deliberate": 2.0}
 SHORTCUTS = ("ctrl+alt+space", "ctrl+alt+w", "ctrl+shift+alt+space")
 
@@ -17,7 +18,7 @@ DEFAULTS: dict[str, Any] = {
     "pace": "balanced",
     "model": "",  # empty: whatever Freehand uses for new sessions
     "effort": "low",
-    "picture": True,  # send a picture of the active window with each message
+    "scope": "controls",  # what of the screen it may see; pictures only once the person has chosen them
     "speak": False,
     "instructions": "",
     "voice_model": "small",
@@ -31,23 +32,42 @@ def home() -> Path:
     return Path(os.environ.get("WINGSUIT_HOME") or Path(os.environ["LOCALAPPDATA"]) / "Wingsuit")
 
 
-def load() -> dict[str, Any]:
+def _saved() -> dict[str, Any]:
     try:
         saved = json.loads((home() / "config.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        saved = {}
-    saved = saved if isinstance(saved, dict) else {}
+        return {}
+    return saved if isinstance(saved, dict) else {}
+
+
+def scope_chosen() -> bool:
+    """False for a new or damaged file, and for one from before there were scopes."""
+    scope = _saved().get("scope")
+    return isinstance(scope, str) and scope in SCOPES
+
+
+def load() -> dict[str, Any]:
+    saved = _saved()
     known = {k: v for k, v in saved.items() if k in DEFAULTS and type(v) is type(DEFAULTS[k])}
     settings = {**DEFAULTS, **known}
     if settings["mode"] not in MODES:
         settings["mode"] = "ask"
     if settings["pace"] not in PACES:
         settings["pace"] = "balanced"
+    if settings["scope"] not in SCOPES:
+        settings["scope"] = DEFAULTS["scope"]
+    names = [p for p in settings["private"] if isinstance(p, str)]
+    if len(names) < len(settings["private"]):  # damaged: rather too much is private than too little
+        names += [p for p in DEFAULTS["private"] if p not in names]
+    settings["private"] = names
     return settings
 
 
 def save(settings: dict[str, Any]) -> None:
-    write(home() / "config.json", {k: settings[k] for k in DEFAULTS if settings.get(k) != DEFAULTS[k]})
+    changed = {k: settings[k] for k in DEFAULTS if settings.get(k) != DEFAULTS[k]}
+    scope = settings.get("scope", DEFAULTS["scope"])
+    # "picture" is for a version from before there were scopes: it would send pictures unless told not to.
+    write(home() / "config.json", {**changed, "scope": scope, "picture": scope in ("window", "display")})
 
 
 def write(path: Path, data: Any) -> None:

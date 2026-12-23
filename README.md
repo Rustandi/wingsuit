@@ -32,7 +32,22 @@ To update, run `wingsuit quit`, `uv tool upgrade wingsuit` and `wingsuit setup`.
 | **Esc** twice, or **Stop** | nothing more happens until you write or talk again, or press **Allow again**. What you were saying is forgotten |
 
 The bar also says how much it may do. **Ask first** asks before it sends, pays or deletes. **Only show me** never clicks.
-**Don't ask** is for when you trust it. Model, effort, mouse speed, voice and your own instructions are in Settings.
+**Don't ask** is for when you trust it.
+
+Beside it, **Sees** says what of your screen it may see, and so pass on to your model:
+
+| Sees | |
+|---|---|
+| Nothing | only your words. It cannot point or act either |
+| Controls only | names, text and values of the controls in the active window, no pictures. This is how it starts |
+| This window | also pictures of the window that is active at that moment, one with each message. Other windows are black in them |
+| Whole screen | also pictures of everything on the screen |
+
+"This window" is not tied to one app: it follows the window you or Wingsuit bring to the front. Less takes effect at once,
+also in the middle of a task, but what your model already has cannot be taken back. It limits Wingsuit only: Freehand's own
+shell can still do whatever your account can.
+
+Model, effort, mouse speed, voice and your own instructions are in Settings.
 
 After `wingsuit setup` you can also ask in any Freehand conversation, in the terminal or its window: "open Paint and draw
 a house". The bar then appears, so that you see what happens and can stop it.
@@ -57,12 +72,15 @@ As of 23 December 2026, from OpenAI's documentation and the source code of
 
 ## What leaves your PC
 
-- With each message: the names and values of the controls in the active window, and a picture of that window. They go to
-  the provider of your model, and stay in Freehand's session like everything else it does. Settings can turn the picture
-  off.
+- With each message, unless it sees nothing: the names, text and values of the controls in the active window. When you
+  allow it, a picture too. They go to the provider of your model, and stay in Freehand's session like everything else it
+  does. The titles of your other windows go there when it asks for the list of windows.
+- Until version 0.1.0 pictures were on. After an update they are off until you choose **This window**, and the bar says so
+  once. Your list of private apps stays as it is.
 - Your voice does not. A speech model writes it down on your PC; it is downloaded once, about 480 MB.
-- Password fields are never read or filled in. Windows of password managers are blacked out in pictures, and Wingsuit
-  does not use them. Settings has the list.
+- Password fields are never read or filled in, and are black in pictures. When an app does not say whether it has any,
+  there is no picture of it. Windows of password managers are black as well, are not named in lists, and Wingsuit does not
+  use them. Settings has the list; it goes by the names of apps and window titles.
 
 ## Limits
 
@@ -78,6 +96,8 @@ As of 23 December 2026, from OpenAI's documentation and the source code of
   only looks and points until you restart it.
 - A point in a picture is refused when the window was resized or closed, when Wingsuit scrolled it, or after 5 minutes. It
   cannot tell when you, or the app itself, moved things inside a window of the same size.
+- It cannot recognise secrets that are not in a password field, such as a key in a text file or a password an app shows as
+  plain text. See-through overlays on top of a window, such as a frame counter, are part of its picture.
 - Stop cannot take back a click or key that Windows already has, or what an app does because of it.
 - In a program that does not tell Windows about its controls, such as a game, it can only go by the picture.
 - It has been tried on one PC, with Windows 11 and one screen at 100 %.

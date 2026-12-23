@@ -235,6 +235,16 @@ def is_popup(hwnd: int) -> bool:
     return bool(style & 0x80000000) and style & 0x00C00000 != 0x00C00000
 
 
+def see_through(hwnd: int) -> bool:
+    """Whether what is behind it may shine through."""
+    return bool(user32.GetWindowLongPtrW(hwnd, -20) & 0x00080000)
+
+
+def click_through(hwnd: int) -> bool:
+    """An overlay that is there to be looked through, often as large as the screen."""
+    return user32.GetWindowLongPtrW(hwnd, -20) & 0x00080020 == 0x00080020
+
+
 def foreground() -> int:
     return user32.GetForegroundWindow() or 0
 
