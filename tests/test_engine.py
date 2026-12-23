@@ -463,7 +463,8 @@ def test_do_stops_at_the_first_step_that_fails(rig, desk, form):
 
 
 def test_an_unknown_command_says_which_there_are(rig):
-    assert "choose from look, read" in rig("clik", "Save").text
+    said = rig("clik", "Save").text.replace("'", "")  # some versions of Python put each name in quotes
+    assert "choose from look, read" in said
 
 
 # ---- showing ---------------------------------------------------------------------------------------------------------------
