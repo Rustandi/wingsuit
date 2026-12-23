@@ -166,7 +166,9 @@ class App(QObject):
             notes.append("Wingsuit cannot notice when you take over or press Esc twice, so it will not use the mouse "
                          f"or keyboard: {self.watcher.problem}. Restart Wingsuit to try again.")
         if not config.scope_chosen():
-            notes.append("Wingsuit sees the names, text and values of controls in the active window, and takes no "
+            notes.append("Wingsuit sees the active window, and sends a picture of it to your model with each message. "
+                         "To change that, use **Sees** below." if Policy.of(self.settings).pictures() else
+                         "Wingsuit sees the names, text and values of controls in the active window, and takes no "
                          "pictures. To let it send pictures too, choose **This window** under **Sees** below.")
             with contextlib.suppress(OSError):
                 config.save(self.settings)  # said once

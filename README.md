@@ -39,8 +39,8 @@ Beside it, **Sees** says what of your screen it may see, and so pass on to your 
 | Sees | |
 |---|---|
 | Nothing | only your words. It cannot point or act either |
-| Controls only | names, text and values of the controls in the active window, no pictures. This is how it starts |
-| This window | also pictures of the window that is active at that moment, one with each message. Other windows are black in them |
+| Controls only | names, text and values of the controls in the active window, no pictures |
+| This window | also pictures of the window that is active at that moment, one with each message. Other windows are black in them. This is how it starts |
 | Whole screen | also pictures of everything on the screen |
 
 "This window" is not tied to one app: it follows the window you or Wingsuit bring to the front. Less takes effect at once,
@@ -72,11 +72,11 @@ As of 23 December 2026, from OpenAI's documentation and the source code of
 
 ## What leaves your PC
 
-- With each message, unless it sees nothing: the names, text and values of the controls in the active window. When you
-  allow it, a picture too. They go to the provider of your model, and stay in Freehand's session like everything else it
+- With each message, unless it sees nothing: the names, text and values of the controls in the active window,
+  and a picture of that window unless you chose **Controls only**. They go to the provider of your model, and stay in Freehand's session like everything else it
   does. The titles of your other windows go there when it asks for the list of windows.
-- Until version 0.1.0 pictures were on. After an update they are off until you choose **This window**, and the bar says so
-  once. Your list of private apps stays as it is.
+- Pictures are on from the start, and the bar says so once. If you had turned them off in version 0.1.0 they stay off, and
+  they are off when your settings file is damaged. Your list of private apps stays as it is.
 - Your voice does not. A speech model writes it down on your PC; it is downloaded once, about 480 MB.
 - Password fields are never read or filled in, and are black in pictures. When an app does not say whether it has any,
   there is no picture of it. Windows of password managers are black as well, are not named in lists, and Wingsuit does not

@@ -807,12 +807,14 @@ def test_saving_other_settings_does_not_bring_an_old_scope_back(app):
 
 
 def test_somebody_who_never_chose_is_told_once(qt, app, tmp_path):
-    for saved, told in (('{"picture": true}', True), (None, False)):
+    for saved, told, scope in (('{"picture": true}', "sends a picture", "window"), (None, "", "window"),
+                               ('{"picture": false}', "takes no pictures", "controls"), (None, "", "controls")):
         if saved:
             (tmp_path / "config.json").write_text(saved, encoding="utf-8")
         again = module.App()
-        assert again.settings["scope"] == "controls"
-        assert ("takes no pictures" in again.bar.reply_box.toPlainText()) is told
+        assert again.settings["scope"] == scope
+        said = again.bar.reply_box.toPlainText()
+        assert told in said if told else not said
         again.tray.hide()
         again.bar.hide()
 

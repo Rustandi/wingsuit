@@ -88,12 +88,14 @@ def test_damaged_settings_allow_the_least():
 
 
 @pytest.mark.parametrize(("saved", "scope", "chosen"), [
-    ('{"picture": false}', "controls", False), ('{"picture": true}', "controls", False), ("{", "controls", False),
+    ('{"picture": false}', "controls", False), ('{"picture": true}', "window", False), ("{", "controls", False),
+    (None, "window", False), ("{}", "window", False), ('{"picture": "no"}', "controls", False), ("[]", "controls", False),
     ('{"scope": "everything"}', "controls", False), ('{"scope": 1}', "controls", False),
     ('{"scope": "window"}', "window", True), ('{"scope": "none", "picture": true}', "none", True)])
-def test_old_and_damaged_files_never_share_more(monkeypatch, tmp_path, saved, scope, chosen):
+def test_pictures_are_on_unless_turned_off_or_unclear(monkeypatch, tmp_path, saved, scope, chosen):
     monkeypatch.setenv("WINGSUIT_HOME", str(tmp_path))
-    (tmp_path / "config.json").write_text(saved, encoding="utf-8")
+    if saved is not None:
+        (tmp_path / "config.json").write_text(saved, encoding="utf-8")
     assert config.load()["scope"] == scope
     assert config.scope_chosen() is chosen
 

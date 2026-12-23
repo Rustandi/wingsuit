@@ -215,7 +215,7 @@ def test_settings_come_back_and_only_changes_are_written(monkeypatch, tmp_path):
     assert config.load() == config.DEFAULTS
     config.save({**config.DEFAULTS, "effort": "medium"})
     assert json.loads((tmp_path / "config.json").read_text(encoding="utf-8")) == {
-        "effort": "medium", "scope": "controls", "picture": False}
+        "effort": "medium", "scope": "window", "picture": True}
     assert config.load()["effort"] == "medium"
 
 
@@ -223,7 +223,8 @@ def test_settings_come_back_and_only_changes_are_written(monkeypatch, tmp_path):
 def test_a_damaged_settings_file_does_not_stop_the_app(monkeypatch, tmp_path, text):
     monkeypatch.setenv("WINGSUIT_HOME", str(tmp_path))
     (tmp_path / "config.json").write_text(text, encoding="utf-8")
-    assert config.load() == config.DEFAULTS
+    readable = text.startswith("{")  # else nobody knows whether the person had turned pictures off
+    assert config.load() == {**config.DEFAULTS, "scope": "window" if readable else "controls"}
 
 
 def test_programs_are_found_by_the_names_people_use():

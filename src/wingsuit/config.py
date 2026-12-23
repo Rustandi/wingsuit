@@ -18,7 +18,7 @@ DEFAULTS: dict[str, Any] = {
     "pace": "balanced",
     "model": "",  # empty: whatever Freehand uses for new sessions
     "effort": "low",
-    "scope": "controls",  # what of the screen it may see; pictures only once the person has chosen them
+    "scope": "window",  # what of the screen it may see
     "speak": False,
     "instructions": "",
     "voice_model": "small",
@@ -32,30 +32,42 @@ def home() -> Path:
     return Path(os.environ.get("WINGSUIT_HOME") or Path(os.environ["LOCALAPPDATA"]) / "Wingsuit")
 
 
-def _saved() -> dict[str, Any]:
+def _saved() -> dict[str, Any] | None:
+    """None for a file that is there and cannot be understood."""
     try:
         saved = json.loads((home() / "config.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except FileNotFoundError:
         return {}
-    return saved if isinstance(saved, dict) else {}
+    except (OSError, ValueError):
+        return None
+    return saved if isinstance(saved, dict) else None
+
+
+def _scope(saved: dict[str, Any] | None) -> str:
+    """Pictures are on, unless the person had turned them off or what they chose cannot be read."""
+    if saved is None:
+        return "controls"
+    if "scope" in saved:
+        scope = saved["scope"]
+        return scope if isinstance(scope, str) and scope in SCOPES else "controls"
+    return "window" if saved.get("picture", True) is True else "controls"  # from before there were scopes
 
 
 def scope_chosen() -> bool:
     """False for a new or damaged file, and for one from before there were scopes."""
-    scope = _saved().get("scope")
+    scope = (_saved() or {}).get("scope")
     return isinstance(scope, str) and scope in SCOPES
 
 
 def load() -> dict[str, Any]:
     saved = _saved()
-    known = {k: v for k, v in saved.items() if k in DEFAULTS and type(v) is type(DEFAULTS[k])}
+    known = {k: v for k, v in (saved or {}).items() if k in DEFAULTS and type(v) is type(DEFAULTS[k])}
     settings = {**DEFAULTS, **known}
     if settings["mode"] not in MODES:
         settings["mode"] = "ask"
     if settings["pace"] not in PACES:
         settings["pace"] = "balanced"
-    if settings["scope"] not in SCOPES:
-        settings["scope"] = DEFAULTS["scope"]
+    settings["scope"] = _scope(saved)
     names = [p for p in settings["private"] if isinstance(p, str)]
     if len(names) < len(settings["private"]):  # damaged: rather too much is private than too little
         names += [p for p in DEFAULTS["private"] if p not in names]
