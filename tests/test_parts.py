@@ -279,7 +279,6 @@ def test_the_microphone_is_let_go_and_what_it_heard_forgotten(monkeypatch):
 
 
 def test_nothing_is_downloaded_without_telling(monkeypatch):
-    import faster_whisper
     asked = []
 
     def download(size, local_files_only=False):
@@ -288,8 +287,9 @@ def test_nothing_is_downloaded_without_telling(monkeypatch):
             raise FileNotFoundError
         return "folder"
 
-    monkeypatch.setattr(faster_whisper, "download_model", download)
-    monkeypatch.setattr(faster_whisper, "WhisperModel", lambda folder, **options: folder)
+    # Stands in for the real one, which is only there with the voice extra.
+    monkeypatch.setitem(sys.modules, "faster_whisper", SimpleNamespace(
+        download_model=download, WhisperModel=lambda folder, **options: folder))
     ear, told = voice.Ear(lambda level: None), []
     ear.load("small")
     assert asked == [True]

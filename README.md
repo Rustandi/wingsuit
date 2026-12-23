@@ -97,6 +97,19 @@ uv run pytest -q                             # on a make-believe desktop
 WINGSUIT_LIVE=1 uv run pytest -q tests/test_live.py  # takes the real mouse and keyboard once you leave them alone
 ```
 
+Every pull request runs the first two checks on Windows with Python 3.11, 3.12 and 3.13, without the voice part. The same
+in Git Bash, for one version and without touching your own `.venv`:
+
+```bash
+export UV_PYTHON=3.11 UV_PROJECT_ENVIRONMENT="$(mktemp -d)" WINGSUIT_LIVE=0 QT_QPA_PLATFORM=offscreen
+uv sync --locked --extra dev
+uv run --no-sync ruff check src tests
+uv run --no-sync pytest -q -rs
+```
+
+The tests in `tests/test_live.py` are skipped there, with the reason "uses the real mouse and keyboard". That is expected;
+any other skip or failure is not.
+
 To use your changes in the installed command, run `wingsuit quit` and then `uv tool install --reinstall ".[voice]"`.
 
 ## Development plan
