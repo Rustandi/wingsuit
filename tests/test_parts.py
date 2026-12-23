@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -229,7 +230,6 @@ def test_programs_are_found_by_the_names_people_use():
 
 
 def test_nothing_is_downloaded_without_telling(monkeypatch):
-    import faster_whisper
     asked = []
 
     def download(size, local_files_only=False):
@@ -238,8 +238,9 @@ def test_nothing_is_downloaded_without_telling(monkeypatch):
             raise FileNotFoundError
         return "folder"
 
-    monkeypatch.setattr(faster_whisper, "download_model", download)
-    monkeypatch.setattr(faster_whisper, "WhisperModel", lambda folder, **options: folder)
+    # Stands in for the real one, which is only there with the voice extra.
+    monkeypatch.setitem(sys.modules, "faster_whisper", SimpleNamespace(
+        download_model=download, WhisperModel=lambda folder, **options: folder))
     ear, told = voice.Ear(lambda level: None), []
     ear.load("small")
     assert asked == [True]
