@@ -825,3 +825,11 @@ def test_a_long_model_name_is_shortened_and_told_in_full(app):
     assert name not in app.bar.model_button.text()
     assert app.bar.model_button.text().endswith("medium")
     assert name in app.bar.model_button.toolTip()
+
+
+def test_a_command_is_told_in_one_word_why_it_was_refused(app):
+    app.engine.run = lambda *a: Reply("The person said no.", ok=False, reason="declined")
+    request = {"argv": ["click", "Send"], "session": "other"}
+    assert app.answer(request, lambda: False) == {"ok": False, "text": "The person said no.", "reason": "declined"}
+    app.engine.run = lambda *a: Reply("Clicked.")
+    assert "reason" not in app.answer(request, lambda: False)

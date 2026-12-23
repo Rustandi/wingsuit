@@ -11,7 +11,7 @@ import shlex
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path, PureWindowsPath
 from typing import Any, Protocol
 
@@ -19,15 +19,19 @@ from wingsuit import capture, safety, win32
 from wingsuit.apps import Apps, plain
 from wingsuit.capture import Picture
 from wingsuit.config import PACES
+from wingsuit.decide import Decision, Subject, digest, filled_in, identity, same_field, steady
 from wingsuit.inputs import ENTER, SHIFT, BadKey, Hands, modifiers_down, parse_chord
 from wingsuit.observe import Display, Observation, Outside, Place, Scene, Stale
 from wingsuit.policy import BLIND, Policy
+from wingsuit.safety import SPACE
 from wingsuit.uia import Control, Reader, Unreadable, shorten
 from wingsuit.win32 import Rect, Window
 
 RESUME_AFTER_S = 1.2  # how long the person's hands must rest before Wingsuit goes on
 PERSON_LIMIT_S = 90
 DOUBLE_CLICK_S = win32.user32.GetDoubleClickTime() / 1000
+FOCUS_S = 0.4  # how long an app may take to move the keyboard from one field to another
+KEY_LANDS_S = 0.15  # how long a key may take to move the keyboard, before one that would press a button
 LINES = 150
 POINT = re.compile(r"(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)")
 STOPPED = "The person pressed stop. Do nothing more on the screen until they ask you to."
@@ -37,7 +41,30 @@ POPUPS = {"#32768", "Xaml_WindowedPopupClass", "ComboLBox"}
 
 
 class Refused(Exception):
-    """Nothing was done, and why: the model reads this."""
+    """Nothing was done, and why: the model reads this. *reason* says the same to a program, in one word."""
+    reason = ""
+
+
+class Changed(Refused):
+    """What was meant is not there any more, so the rest was not done."""
+    reason = "target_changed"
+
+
+class ReviewAgain(Refused):
+    """The person said yes to something that is no longer what would happen."""
+    reason = "review_required"
+
+    def __init__(self, why: str) -> None:
+        super().__init__(f"{why} So their yes was not used. `look` at what is there now; if it is still wanted, do it "
+                         "again and they will be asked again.")
+
+
+class Declined(Refused):
+    reason = "declined"
+
+
+class NoAnswer(Refused):
+    reason = "no_answer"
 
 
 class Stopped(Refused):
@@ -54,6 +81,10 @@ class News(Refused):
 
 class TakenOver(Exception):
     """The person moved the mouse or pressed a key just before Wingsuit was going to."""
+
+
+class Moved(Exception):
+    """The right thing, but no longer at that point."""
 
 
 @dataclass
@@ -78,6 +109,7 @@ class Reply:
     picture: Picture | None = None
     ok: bool = True
     display: bool = False  # the picture shows more than one window
+    reason: str = ""  # why it was not done, as one word, for the kinds of refusal that have one
 
 
 @dataclass
@@ -111,6 +143,9 @@ class Client:
     hwnd: int = 0
     seen: Observation | None = None  # what X,Y targets refer to: the latest picture, without the picture itself
     unseen: str = NO_PICTURE  # why there is none
+    home: tuple[int, int] = (0, 0)  # the app window, and its process, that was in front when it was last told
+    focus: Control | None = None  # what had the keyboard then
+    told: float = 0.0
     count: int = 0
 
     def number(self, found: list[Control]) -> None:
@@ -258,7 +293,7 @@ class Engine:
             gone = {h for h in hwnds if not policy.sees or ((w := win32.window(h)) and self.is_private(w))}
             if gone:
                 client.controls = {n: c for n, c in list(client.controls.items()) if c.hwnd not in gone}
-                client.lines = {}
+                client.lines, client.focus = {}, None
 
     # ---- the person comes first --------------------------------------------------------------------------------------
     def stop(self) -> None:
@@ -310,7 +345,7 @@ class Engine:
 
     def drive(self, step: Callable[[], Any]) -> Any:
         """Do *step*. When the person takes the mouse or keyboard first, wait until they rest and start it over."""
-        limit = time.monotonic() + PERSON_LIMIT_S
+        limit, moved = time.monotonic() + PERSON_LIMIT_S, 0
         while True:
             self.let_person_finish(limit)
             self.heed()  # what they did may have been writing a message
@@ -318,6 +353,10 @@ class Engine:
                 return step()
             except TakenOver:
                 continue
+            except Moved:
+                moved += 1
+                if moved > 2:
+                    raise Changed("It keeps moving, so nothing was done. `wait` a moment and try again.") from None
 
     def let_person_finish(self, limit: float) -> None:
         waited = False
@@ -340,10 +379,72 @@ class Engine:
             return
         answer = self.stage.ask(question, detail, self.halted)
         self.alive()
+        if answer == "late":
+            raise NoAnswer("The person did not answer, so nothing was done.")
         if answer != "yes":
-            raise Refused("The person did not answer, so nothing was done." if answer == "late" else
-                          "The person said no. Do not try it another way; ask them what they want instead.")
+            raise Declined("The person said no. Do not try it another way; ask them what they want instead.")
         self.watcher.last_input = 0.0  # answering was not taking over
+
+    def subject(self, client: Client, hwnd: int, action: str, *targets: Control | None) -> Subject:
+        w = win32.window(hwnd)
+        form = filled_in(self.reader.controls(self.scope(w))) if w else ""
+        return Subject(self._who, client.seen.id if client.seen else 0, action, hwnd, w.pid if w else 0,
+                       digest(steady(w.title)) if w else "", tuple(map(identity, targets)), form)
+
+    def review(self, question: str, detail: str, subject: Callable[[], Subject]) -> Decision | None:
+        """Ask, and keep what the answer was about. None when the person does not want to be asked."""
+        if self.settings["mode"] == "free":
+            return None
+        about = subject()  # before the question: what changes while they read it was not agreed to
+        self.ask(question, detail)
+        return Decision(about, time.monotonic())
+
+    def agreed(self, decision: Decision | None, subject: Callable[[], Subject]) -> None:
+        if decision and (why := decision.broken(subject(), time.monotonic())):
+            raise ReviewAgain(why)
+
+    # ---- the window and field that this conversation knows ----------------------------------------------------------
+    def home(self, w: Window) -> tuple[int, int]:
+        """The same for a window and its dialogs."""
+        top = win32.owner(w.hwnd)
+        return top, win32.pid_of(top) or w.pid
+
+    def tell(self, client: Client, w: Window) -> None:
+        """This conversation learns that *w* is in front: commands without a number or a point go there."""
+        client.home, client.focus, client.told = self.home(w), None, time.monotonic()
+        if win32.same_app(win32.foreground(), w.hwnd) and (focus := self.reader.focused()):
+            client.focus = replace(focus, value="")
+
+    def here(self, client: Client, target: str = "") -> None:
+        """A name, or no target at all, means the window it was told about, and not one the person went to since."""
+        if target and (POINT.fullmatch(target.strip()) or target.strip().isdigit()):
+            return
+        w = self.front()
+        self.refuse_private(w)
+        if client.home == (0, 0):
+            client.home = self.home(w)
+        elif client.home != self.home(w):
+            raise Changed(f'The active window is now "{self.called(w)}", not the one you were told about, so nothing was '
+                          "done there. `look` first, or `focus` the window you mean.")
+
+    def in_front(self, client: Client) -> bool:
+        front = win32.window(win32.foreground())
+        return bool(front) and self.home(front) == client.home
+
+    def focus_on(self, want: Control | None) -> Control | None:
+        """What has the keyboard. After Wingsuit's own bar had it, it takes a moment to come back to *want*."""
+        end = time.monotonic() + FOCUS_S
+        while True:
+            now = self.reader.focused()
+            if want is None or same_field(want, now) or time.monotonic() > end:
+                return now
+            time.sleep(0.03)
+
+    def same_place(self, client: Client, now: Control | None) -> None:
+        """Only a person who touched something since is taken to have gone elsewhere: apps move the focus by themselves."""
+        if client.focus and self.watcher.last_input > client.told and not same_field(client.focus, now):
+            raise Changed("The person went to another field since you were told, so nothing was done. `look` first, or "
+                          "use `--into` to say which field you mean.")
 
     # ---- windows ----------------------------------------------------------------------------------------------------
     def note_front(self) -> None:
@@ -445,6 +546,7 @@ class Engine:
         lines = {c.n: c.line() for c in found}
         old = client.lines if client.hwnd == w.hwnd else {}
         client.hwnd, client.lines = w.hwnd, lines
+        self.tell(client, w)
         head = f'Window "{shorten(w.title)}" ({w.exe})'
         new = [n for n in lines if n not in old]
         gone = [n for n in old if n not in lines]
@@ -616,6 +718,30 @@ class Engine:
         elif other and other.active and other.name != c.name:
             raise Refused(f'"{spot.label}" is behind the {other.role} "{other.name}", or scrolled out of view.')
 
+    def still(self, spot: Spot, over: int, exact: bool = True) -> None:
+        """The last look before a press: is what was found still there, and would it be hit? *over*: the window that was
+        at that point. Not *exact*: other things may lie there, as where something is dropped."""
+        c = spot.control
+        if c:
+            now = self.reader.refresh(c)
+            if now is None:
+                raise Changed(f'"{spot.label}" is no longer there, so nothing was done. `look` lists what is.')
+            if now.role != c.role or (c.name and now.name != c.name):
+                raise Changed(f'"{spot.label}" is now "{now.name}", so nothing was done. `look` lists what is there.')
+            if not now.enabled:
+                raise Changed(f'"{spot.label}" is disabled now, so nothing was done.')
+            if now.offscreen or not now.rect.holds(*spot.point):
+                raise Moved
+            if exact and win32.under(*spot.point) == win32.root(c.hwnd):  # as in aim(): browsers err about open lists
+                point, other = self.reader.hit(c, [spot.point])
+                if not point and other and other.active and other.name != c.name:
+                    raise Moved
+        top = win32.under(*spot.point)
+        if (w := win32.window(top)):
+            self.refuse_private(w)
+        if self.cover(spot) if spot.hwnd else top != over:
+            raise Changed(f'Something else is in front of "{spot.label}" now, so nothing was done. `look` first.')
+
     # ---- running ----------------------------------------------------------------------------------------------------
     def run(self, argv: list[str], client_id: str = "", gone: Callable[[], bool] = lambda: False) -> Reply:
         self._run.stops = self.stops  # before it waits for its turn: a stop meanwhile is meant for it too
@@ -636,7 +762,7 @@ class Engine:
                 reply.text += "\n(The person used the mouse or keyboard meanwhile, so the screen may have changed.)"
             return reply
         except (Refused, BadKey, Unreadable, OSError) as exc:
-            return Reply(str(exc), ok=False)
+            return Reply(str(exc), ok=False, reason=getattr(exc, "reason", ""))
         finally:
             if locked:
                 self._gone = lambda: False
@@ -650,15 +776,20 @@ class Engine:
             self.insist(self.policy.against_seeing())
         if args.command in DRAWING:
             return self.drawing(client, args)
+        began = time.monotonic()
         did = getattr(self, f"do_{args.command}")(client, args)
         if isinstance(did, Reply):
             return did
-        return self.aftermath(client, did) if last else self.pause(did)
+        return self.aftermath(client, did) if last else self.pause(client, did, began)
 
-    def pause(self, did: str) -> Reply:
+    def pause(self, client: Client, did: str, began: float) -> Reply:
         if not self.policy.sees:
             return Reply(did)
         capture.settle(self.front().rect, 0.8)
+        w = self.front()
+        # The next step belongs to the window that this one opened, but not to one that the person went to.
+        if self.watcher.last_input < began and not self.is_private(w):
+            self.tell(client, w)
         return Reply(did)
 
     def aftermath(self, client: Client, did: str) -> Reply:
@@ -803,44 +934,70 @@ class Engine:
         return Reply(f"Wingsuit {mode}. It may see {sees}.{front}{stopped}")
 
     # ---- do ---------------------------------------------------------------------------------------------------------
-    def check_label(self, client: Client, spot: Spot, why: str) -> None:
-        c = spot.control or self.reader.at(*spot.point)
-        w = win32.window(win32.root(spot.hwnd)) if spot.hwnd else win32.window(win32.under(*spot.point))
+    def check_label(self, client: Client, spot: Spot, why: str, action: str) -> Decision | None:
+        """Ask first when it says that it sends, pays or deletes, or when the model asked for it."""
+        def there() -> Control | None:
+            return spot.control or self.reader.at(*spot.point)
+
+        c, hwnd = there(), win32.root(spot.hwnd) if spot.hwnd else win32.under(*spot.point)
+        w = win32.window(hwnd)
         around_it = [o.name for o in client.controls.values() if c and o.hwnd == spot.hwnd and o.role == "text"]
         name = c.name if c else ""
         if why or (c and c.role != "field" and safety.risky_label(name, around_it if len(around_it) < 25 else ())):
-            self.ask(why or f'Click "{name}"?', f"in {shorten(w.title or w.exe, 60)}" if w else "")
+            return self.review(why or f'Click "{name}"?', f"in {shorten(w.title or w.exe, 60)}" if w else "",
+                               lambda: self.spot_subject(client, spot, action))
+        return None
+
+    def spot_subject(self, client: Client, spot: Spot, action: str) -> Subject:
+        hwnd = win32.root(spot.hwnd) if spot.hwnd else win32.under(*spot.point)
+        c = spot.control
+        return self.subject(client, hwnd, action, self.reader.refresh(c) if c else self.reader.at(*spot.point))
 
     def do_click(self, client: Client, a: Any) -> str:
-        target, checked = " ".join(a.target), False
-        hold = parse_chord(a.hold) if a.hold else []
+        return f'Clicked "{self.click_on(client, a).label}".'
+
+    def click_on(self, client: Client, a: Any) -> Spot:
+        target, hold = " ".join(a.target), parse_chord(a.hold) if a.hold else []
         self.acting(f"Clicking {target}")
-        spot = Spot((0, 0), target)
+        spot, decision = Spot((0, 0), target), None
+        action = digest("click", target, a.right, a.middle, a.double, hold, a.confirm)
 
         def step() -> None:
-            nonlocal checked, spot
+            nonlocal decision, spot
+            self.here(client, target)
             spot = self.spot(client, target)
             self.acting(f"Clicking {spot.label}")
             if spot.control and not spot.control.enabled:
                 raise Refused(f'"{spot.label}" is disabled, so clicking it does nothing.')
-            if not checked:
-                self.check_label(client, spot, a.confirm)
-                checked = True
-                if POINT.fullmatch(target.strip()):  # the answer may have taken a while
+            if decision is None:
+                decision = self.check_label(client, spot, a.confirm, action)
+                if decision:  # the answer may have taken a while
+                    self.agreed(decision, lambda: self.spot_subject(client, spot, action))
+                    self.here(client, target)
                     spot = self.spot(client, target)
             self.reach(spot)
+            over = win32.under(*spot.point)
+
+            def ready() -> None:
+                self.agreed(decision, lambda: self.spot_subject(client, spot, action))
+                self.still(spot, over)
+
             plain_click = not (a.right or a.middle or a.double or hold)
-            self.alive()  # a quiet press does not pass the gate of the hands
-            self.insist(self.policy.against_acting())
-            if a.quiet and plain_click and spot.control and self.reader.press(spot.control):
-                return
-            self.unhurried(spot)
-            self.hands.click(*spot.point, "right" if a.right else "middle" if a.middle else "left",
-                             2 if a.double else 1, hold)
-            self._clicked = (time.monotonic(), spot.point, spot.hwnd)
+            if a.quiet:
+                if not (plain_click and spot.control):
+                    raise Refused("--quiet is only for a plain click on a control from the list. Leave it out.")
+                ready()
+                self.gate()
+                if not self.reader.press(spot.control):
+                    raise Refused(f'"{spot.label}" can only be pressed with the mouse. Leave out --quiet.')
+            else:
+                self.unhurried(spot)
+                self.hands.click(*spot.point, "right" if a.right else "middle" if a.middle else "left",
+                                 2 if a.double else 1, hold, ready=ready)
+                self._clicked = (time.monotonic(), spot.point, spot.hwnd)
 
         self.drive(step)
-        return f'Clicked "{spot.label}".'
+        return spot
 
     def unhurried(self, spot: Spot) -> None:
         """Apps expect a hand. A second click in the same place would be a double click, and Qt's drop-down lists
@@ -854,6 +1011,7 @@ class Engine:
         self.acting(f"Pointing at {target}")
 
         def step() -> str:
+            self.here(client, target)
             spot = self.spot(client, target)
             self.reach(spot)
             self.hands.move(*spot.point)
@@ -862,35 +1020,62 @@ class Engine:
         return f'The mouse is over "{self.drive(step)}".'
 
     def do_type(self, client: Client, a: Any) -> str:
-        text = " ".join(a.text)
+        text, into = " ".join(a.text), None
         if a.into:
-            self.do_click(client, argparse.Namespace(target=[a.into], double=False, right=False, middle=False,
-                                                     hold="", quiet=False, confirm=""))
+            spot = self.click_on(client, argparse.Namespace(target=[a.into], double=False, right=False, middle=False,
+                                                            hold="", quiet=False, confirm=""))
+            if w := win32.window(win32.root(spot.hwnd) if spot.hwnd else win32.under(*spot.point)):
+                client.home = self.home(w)  # it chose this window itself
+            into = spot.control if spot.control and spot.control.role == "field" else None
             time.sleep(0.1)
         self.acting(f'Typing "{shorten(text, 40)}"')
-        done, first = 0, None
+        done, first, lost, jumped = 0, None, "", -1.0
+
+        def there() -> bool:
+            """Before every few letters: does the same field still have the keyboard?"""
+            nonlocal first, lost, jumped
+            if not self.in_front(client):
+                lost = "another window came to the front"
+                return False
+            now, sent = self.reader.focused(), done + self.hands.written
+            if sent and text[sent - 1] in "\n\t":
+                jumped = time.monotonic()
+            if now and now.password:  # also when the app did not say where it began
+                lost = "a password field got the keyboard"
+                return False
+            if first is None or same_field(first, now):
+                return True
+            if now and time.monotonic() - jumped < FOCUS_S:
+                first = now  # its own line break or tab went on to the next cell or field
+                return True
+            lost = "another field got the keyboard"
+            return False
 
         def step() -> Window:
             nonlocal done, first
+            self.here(client)
             w = self.hold_front()
-            self.refuse_private(w)
-            where = self.reader.focused()
+            where = self.focus_on(first or into)
             if where and where.password:
                 raise Refused("That is a password field. The person types passwords themselves.")
-            if done and first and where and where.key != first.key:
-                raise Refused(f"Typed {done} of {len(text)} characters; then the person moved to another field.")
+            if first and not same_field(first, where):
+                raise Changed(f"Typed {done} of {len(text)} characters; then the person moved to another field.")
+            if into and not first and where and not same_field(into, where):
+                raise Changed(f'"{into.name or into.role}" did not get the keyboard, so nothing was typed. `look` first.')
+            if not first and not a.into:
+                self.same_place(client, where)
             first = first or where
             if a.replace and not done:
-                self.hands.press("ctrl+a")
+                self.hands.press("ctrl+a", ready=lambda: None if there() else self.stray(done, text, lost))
             # In a chat Enter sends, so a line break inside the text must not be a plain Enter.
             newline = (SHIFT, ENTER) if safety.is_chat(w.exe, w.title) else (ENTER,)
-            before = done
+            before, self.hands.written = done, 0
             try:
-                self.hands.write(text[before:], lambda: win32.same_app(win32.foreground(), w.hwnd), newline)
+                self.hands.write(text[before:], there, newline)
             finally:
-                done = before + self.hands.written
+                done, self.hands.written = before + self.hands.written, 0
             if done < len(text):
-                raise Refused(f"Typed {done} of {len(text)} characters; then another window came to the front.")
+                self.stray(done, text, lost)
             return w
 
         try:
@@ -899,27 +1084,86 @@ class Engine:
             raise News(f"Typed {done} of {len(text)} characters. " if done else "") from None
         field_name = (first.name or first.role) if first else "the active window"
         if a.enter:
-            self.press_keys(w, ["enter"], 1, a.confirm, written=text)
+            try:
+                self.press_keys(client, w, ["enter"], 1, a.confirm, written=text, field=first)
+            except Refused as exc:
+                exc.args = (f"Typed the {len(text)} characters, but did not press Enter. {exc}",)
+                raise
         return f'Typed {len(text)} characters into "{field_name}"' + (" and pressed Enter." if a.enter else ".")
 
-    def press_keys(self, w: Window, chords: list[str], times: int, why: str, written: str = "") -> None:
-        parsed = [parse_chord(c) for c in chords]
-        where = self.reader.focused()
-        name = f"{where.name} {where.ident}" if where else ""
-        app = shorten(w.title or w.exe, 60)
-        if why:
-            self.ask(why, f"in {app}")
-        elif any(safety.keys_send(k, w.exe, w.title, name) for k in parsed):
-            self.ask(f"Send this in {app}?", shorten(written or (where.value if where else ""), 400))
-        elif any(safety.keys_delete(k, w.exe) for k in parsed):
-            self.ask("Delete what is selected?", f"in {app}")
+    def stray(self, done: int, text: str, lost: str) -> None:
+        raise Changed(f"Typed {done} of {len(text)} characters; then {lost}.")
 
+    def press_keys(self, client: Client, w: Window, chords: list[str], times: int, why: str, written: str = "",
+                   field: Control | None = None) -> None:
+        """*field*: where it has just typed, which must still have the keyboard for the first key."""
+        parsed = [parse_chord(c) for c in chords]
         left = [c for _ in range(max(1, min(times, 100))) for c in chords]
+        total, app = len(left), shorten(w.title or w.exe, 60)
+        action = digest("keys", left, why, written)
+        ours = not win32.same_app(win32.foreground(), w.hwnd)  # the bar has the keyboard, and tells nothing about the app
+        where = field or (client.focus if ours else self.reader.focused())
+        if not field and not ours:
+            self.same_place(client, where)
+        where = (self.reader.refresh(where) or where) if where else None
+        name = f"{where.name} {where.ident}" if where else ""
+
+        def about() -> Subject:
+            return self.subject(client, w.hwnd, action, self.reader.refresh(where) if where else None)
+
+        decision = None
+        if why:
+            decision = self.review(why, f"in {app}", about)
+        elif any(safety.keys_send(k, w.exe, w.title, name) for k in parsed):
+            decision = self.review(f"Send this in {app}?", shorten(written or (where.value if where else ""), 400), about)
+        elif any(safety.keys_delete(k, w.exe) for k in parsed):
+            decision = self.review("Delete what is selected?", f"in {app}", about)
+
+        def in_place(want: Control | None) -> None:
+            if not self.in_front(client):
+                raise Changed(f"Pressed {total - len(left)} of {total} keys; then another window came to the front.")
+            if want and not same_field(want, self.reader.focused()):
+                raise Changed(f"Pressed {total - len(left)} of {total} keys; then another field got the keyboard.")
+
+        aimed: Control | None = None  # what had the keyboard for the key that is next
 
         def step() -> None:
-            self.hold_front()
+            nonlocal aimed
+            if len(left) < total:  # the person took over in between
+                if decision:
+                    raise ReviewAgain(f"Pressed {total - len(left)} of {total} keys; then the person took over.")
+                in_place(aimed)
             while left:
-                self.hands.press(left[0])
+                begins = len(left) == total
+                if begins:
+                    self.here(client)
+                    self.hold_front()
+                else:  # the key before may have closed a dialog, and for a moment nothing is in front
+                    end = time.monotonic() + FOCUS_S
+                    while not self.in_front(client) and time.monotonic() < end:
+                        time.sleep(0.03)
+                    in_place(None)
+                    if parse_chord(left[0]) in ([ENTER], [SPACE]):
+                        time.sleep(KEY_LANDS_S)  # it could be a button by then, and the person must be asked
+                has = aimed = self.focus_on(where if begins else None)
+                yes = decision
+                if yes is None and has and safety.keys_press(parse_chord(left[0]), has.role) \
+                        and safety.risky_label(has.name):
+                    yes = self.review(f'Press "{has.name}"?', f"in {app}",
+                                      lambda has=has: self.subject(client, w.hwnd, action, self.reader.refresh(has)))
+                    self.here(client)
+                    self.hold_front()
+                    self.focus_on(has)
+
+                def ready(has: Control | None = has, begins: bool = begins, yes: Decision | None = yes) -> None:
+                    in_place(where if begins else has)
+                    if yes is decision:
+                        self.agreed(decision if begins else None, about)
+                    else:
+                        self.agreed(yes, lambda: self.subject(client, w.hwnd, action, self.reader.refresh(has)))
+                    in_place(where if begins else has)  # comparing the form took a moment
+
+                self.hands.press(left[0], ready=ready)
                 left.pop(0)
 
         self.drive(step)
@@ -928,9 +1172,8 @@ class Engine:
         for chord in a.keys:
             parse_chord(chord)
         self.acting(f"Pressing {' '.join(a.keys)}")
-        w = self.front()
-        self.refuse_private(w)
-        self.press_keys(w, a.keys, a.times, a.confirm)
+        self.here(client)
+        self.press_keys(client, self.front(), a.keys, a.times, a.confirm)
         return f"Pressed {' '.join(a.keys)}" + (f" {a.times} times." if a.times > 1 else ".")
 
     def do_scroll(self, client: Client, a: Any) -> str:
@@ -939,6 +1182,7 @@ class Engine:
 
         def step() -> None:
             nonlocal over
+            self.here(client, a.at)
             w = self.hold_front() if not a.at else None
             if a.at:
                 spot = self.spot(client, a.at)
@@ -952,8 +1196,16 @@ class Engine:
                 self.hands.move(*point)
             amount = max(1, min(abs(a.amount), 100))
             over = win32.under(*point)
+
+            def ready() -> None:
+                now = win32.under(*point)
+                if (there := win32.window(now)):
+                    self.refuse_private(there)
+                if now != over and win32.pid_of(now) != win32.pid_of(over):  # its own tooltip may appear there
+                    raise Changed("Another window came under the mouse, so it stopped scrolling. `look` first.")
+
             self.hands.scroll(amount if a.direction in ("up", "right") else -amount,
-                              sideways=a.direction in ("left", "right"))
+                              sideways=a.direction in ("left", "right"), ready=ready)
 
         try:
             self.drive(step)
@@ -964,17 +1216,47 @@ class Engine:
 
     def do_drag(self, client: Client, a: Any) -> str:
         self.acting(f"Dragging {a.start}")
-        if a.confirm:
-            self.ask(a.confirm)
+        decision, action = None, digest("drag", a.start, a.end, a.confirm)
 
-        def step() -> None:
+        def find() -> tuple[Spot, Spot]:
+            self.here(client, a.start)
+            self.here(client, a.end)
             self.spot(client, a.start)
             end = self.spot(client, a.end)
-            start = self.spot(client, a.start)  # again: finding the end may have scrolled it
+            return self.spot(client, a.start), end  # again: finding the end may have scrolled it
+
+        def step() -> None:
+            nonlocal decision
+            start, end = find()
+
+            def about() -> Subject:
+                whole = self.spot_subject(client, start, action)
+                return replace(whole, targets=(*whole.targets, *self.spot_subject(client, end, action).targets))
+
+            if a.confirm and decision is None:
+                decision = self.review(a.confirm, "", about)
+                self.agreed(decision, about)
+                start, end = find()
             self.reach(start)
-            if (over := win32.window(win32.under(*end.point))):
-                self.refuse_private(over)
-            self.hands.drag(start.point, end.point)
+            top, over = win32.under(*start.point), win32.under(*end.point)
+            if there := win32.window(over):
+                self.refuse_private(there)
+            if end.hwnd and self.cover(end):
+                raise Refused(f'"{end.label}" is covered by {self.called(there) if there else "another window"}.')
+
+            def ready() -> None:
+                self.agreed(decision, about)
+                self.still(start, top)
+                self.still(end, over, exact=False)
+
+            def landing() -> None:
+                now = win32.under(*end.point)
+                if (w := win32.window(now)):
+                    self.refuse_private(w)
+                if now != over:
+                    raise Changed(f'Something else came in front of "{end.label}", so it was not dropped there.')
+
+            self.hands.drag(start.point, end.point, ready=ready, landing=landing)
 
         self.drive(step)
         return f"Dragged {a.start} to {a.end}."
@@ -1061,7 +1343,9 @@ class Engine:
                     w = self.front()
                     if not self.is_private(w):
                         done.append(self.report(client, w, self.listing(client, w)))
-                raise Refused("\n".join(done)) from None
+                failed = Refused("\n".join(done))
+                failed.reason = getattr(exc, "reason", "")
+                raise failed from None
             if reply.picture:
                 picture, display = reply.picture, reply.display
             done.append(reply.text)
