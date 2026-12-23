@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 import sys
+import threading
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 from PIL import Image
 
@@ -147,6 +149,18 @@ def test_esc_twice_stops_and_once_does_not(watcher):
     assert watcher.stops == [101.5]
 
 
+def test_a_watcher_that_could_not_start_says_so(monkeypatch):
+    refused = Watcher(lambda: None)
+    assert refused.problem
+    monkeypatch.setattr(refused, "_watch", lambda: None)
+    refused.run()
+    assert refused.problem
+    ended = Watcher(lambda: None)
+    monkeypatch.setattr(ended, "_watch", lambda: setattr(ended, "problem", ""))
+    ended.run()
+    assert "ended" in ended.problem
+
+
 def test_esc_held_down_slowly_or_with_a_key_between_is_not_twice(watcher):
     for i in range(10):
         press(watcher, 0x1B, 1 + i * 0.03)  # repeats while it is held
@@ -227,6 +241,41 @@ def test_programs_are_found_by_the_names_people_use():
     assert best(apps, "Notepad").name == "Notepad"
     assert best(apps, "edge").name == "Microsoft Edge"
     assert best(apps, "photoshop") is None
+
+
+class FakeMicrophones:
+    """Stands in for the sounddevice module."""
+    PortAudioError = OSError
+
+    def __init__(self):
+        self.made = []
+
+    def InputStream(self, *_, callback):
+        stream = SimpleNamespace(on=False, closed=threading.Event(), callback=callback)
+        stream.start = lambda: setattr(stream, "on", True)
+        stream.stop = stream.abort = lambda: setattr(stream, "on", False)
+        stream.close = stream.closed.set
+        self.made.append(stream)
+        return stream
+
+
+def test_the_microphone_is_let_go_and_what_it_heard_forgotten(monkeypatch):
+    microphones = FakeMicrophones()
+    monkeypatch.setitem(sys.modules, "sounddevice", microphones)
+    ear, sound = voice.Ear(lambda level: None), np.ones((4, 1), np.float32)
+    ear.start()
+    microphones.made[0].callback(sound, 4, None, None)
+    ear.drop()
+    assert microphones.made[0].closed.wait(2)
+    assert not len(ear.stop())
+    ear.start("", lambda: False)  # stopped while the microphone was starting
+    assert microphones.made[1].closed.is_set()
+    assert not len(ear.stop())
+    ear.start()
+    microphones.made[2].callback(sound, 4, None, None)
+    assert not len(ear.stop(lambda: False))  # a recording that was stopped does not take that of the next one
+    assert len(ear.stop()) == 4
+    assert microphones.made[2].closed.is_set()
 
 
 def test_nothing_is_downloaded_without_telling(monkeypatch):

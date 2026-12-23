@@ -47,36 +47,59 @@ def microphones() -> list[str]:
 class Ear:
     def __init__(self, on_level: Callable[[float], None]) -> None:
         self.on_level = on_level
-        self._stream: Any = None
-        self._blocks: list[np.ndarray] = []
+        self._recording: tuple[Any, list[np.ndarray]] | None = None  # the stream, and what it has heard
+        self._swapping = threading.Lock()  # held only to exchange the recording, never while Windows is asked anything
         self._model: Any = None
         self._size = ""
         self._loading = threading.Lock()
 
-    def start(self, microphone: str = "") -> None:
+    def start(self, microphone: str = "", wanted: Callable[[], bool] = lambda: True) -> None:
+        """*wanted* is asked once the microphone is on, which takes a while: by then the person may have stopped."""
         try:
             import sounddevice as sd
         except ImportError:
             raise VoiceError(not_installed()) from None
-        self._blocks = []
+        blocks: list[np.ndarray] = []
+
+        def hear(data: np.ndarray, _frames: int, _when: Any, _status: Any) -> None:
+            blocks.append(data[:, 0].copy())
+            self.on_level(min(1.0, float(np.sqrt(np.mean(data ** 2))) * 14))
+
+        stream: Any = None
         try:
-            self._stream = sd.InputStream(RATE, 800, microphone or None, 1, "float32", callback=self._hear)
-            self._stream.start()
+            stream = sd.InputStream(RATE, 800, microphone or None, 1, "float32", callback=hear)
+            stream.start()
         except (sd.PortAudioError, ValueError) as exc:
-            self._stream = None
+            if stream is not None:
+                stream.close()
             raise VoiceError(f"The microphone did not start: {exc}") from None
+        with self._swapping:
+            keep = wanted()
+            if keep:
+                self._recording = (stream, blocks)
+        if not keep:
+            stream.close()
 
-    def _hear(self, data: np.ndarray, _frames: int, _when: Any, _status: Any) -> None:
-        self._blocks.append(data[:, 0].copy())
-        self.on_level(min(1.0, float(np.sqrt(np.mean(data ** 2))) * 14))
-
-    def stop(self) -> np.ndarray:
-        if self._stream is None:
+    def stop(self, wanted: Callable[[], bool] = lambda: True) -> np.ndarray:
+        with self._swapping:
+            recording = self._recording if wanted() else None  # else it is already that of somebody else
+            if recording:
+                self._recording = None
+        if recording is None:
             return np.zeros(0, np.float32)
-        self._stream.stop()
-        self._stream.close()
-        self._stream = None
-        return np.concatenate(self._blocks) if self._blocks else np.zeros(0, np.float32)
+        stream, blocks = recording
+        stream.stop()
+        stream.close()
+        return np.concatenate(blocks) if blocks else np.zeros(0, np.float32)
+
+    def drop(self) -> None:
+        """Let go of the microphone and forget what it heard. Waits for nothing, so any thread may call it."""
+        with self._swapping:
+            recording, self._recording = self._recording, None
+        if recording:
+            stream, blocks = recording
+            threading.Thread(target=lambda: (stream.abort(), stream.close(), blocks.clear()),
+                             name="wingsuit-hush", daemon=True).start()
 
     def load(self, size: str, tell: Callable[[str], None] | None = None) -> None:
         """Without *tell* there is nobody to tell about a download, so it loads only what is on this PC already."""

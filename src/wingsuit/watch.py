@@ -87,7 +87,7 @@ class Watcher(threading.Thread):
         self.last_input = 0.0  # when the person last pressed a key, clicked, or clearly moved the mouse
         self.last_click = (0.0, 0, 0)
         self.ready = threading.Event()
-        self.problem = ""
+        self.problem = "it has not started"  # why the person cannot be noticed, or "" while they can
         self._hwnd = 0
         self._esc_at, self._esc_down = 0.0, False
         self._moved, self._moved_since = 0, 0.0
@@ -97,13 +97,21 @@ class Watcher(threading.Thread):
 
     # ---- the thread -------------------------------------------------------------------------------------------------
     def run(self) -> None:
+        try:
+            self._watch()
+        finally:
+            self.problem = self.problem or "it has ended"
+
+    def _watch(self) -> None:
         self._proc = WNDPROC(self._message)  # kept: Windows holds only the pointer
         instance = kernel32.GetModuleHandleW(None)
         name = f"WingsuitWatcher{id(self):x}"
         user32.RegisterClassW(C.byref(WNDCLASSW(lpfnWndProc=self._proc, hInstance=instance, lpszClassName=name)))
         self._hwnd = user32.CreateWindowExW(0, name, None, 0, 0, 0, 0, 0, W.HWND(-3), None, instance, None)
         devices = (RAWINPUTDEVICE * 2)((1, 2, INPUT_SINK, self._hwnd), (1, 6, INPUT_SINK, self._hwnd))
-        if not user32.RegisterRawInputDevices(devices, 2, C.sizeof(RAWINPUTDEVICE)):
+        if user32.RegisterRawInputDevices(devices, 2, C.sizeof(RAWINPUTDEVICE)):
+            self.problem = ""
+        else:
             self.problem = f"Windows refused to report mouse and keyboard input (error {C.get_last_error()})"
         self._take_hotkey()
         self.ready.set()

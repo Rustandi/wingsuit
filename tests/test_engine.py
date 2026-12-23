@@ -375,6 +375,65 @@ def test_after_stop_nothing_runs_until_it_is_allowed_again(rig, desk, form):
     assert rig("click", "Save").ok
 
 
+def test_a_stopped_command_does_not_go_on_when_new_work_is_allowed(rig, desk, form):
+    rig.stage.writing = True
+    replies = []
+    commands = [threading.Thread(target=lambda: replies.append(rig("click", "Save"))) for _ in range(2)]
+    for command in commands:  # one waits for the person, the other for its turn
+        command.start()
+    time.sleep(0.2)
+    rig.engine.stop()
+    rig.engine.resume()
+    rig.stage.writing = False
+    for command in commands:
+        command.join(3)
+    assert len(replies) == 2
+    assert all("pressed stop" in reply.text for reply in replies)
+    assert not desk.log
+    assert rig("click", "Save").ok
+
+
+@pytest.mark.parametrize("command", [["click", "Send"], ["click", "Send", "--quiet"]])
+def test_a_yes_after_a_stop_does_nothing(rig, desk, form, command):
+    def ask(question, detail, halted):
+        rig.engine.stop()
+        rig.engine.resume()
+        assert halted()
+        return "yes"
+
+    rig.stage.ask = ask
+    assert "pressed stop" in rig(*command).text
+    assert not desk.log
+
+
+@pytest.mark.parametrize("command", [["click", "Save"], ["click", "Save", "--quiet"]])
+def test_a_stop_just_before_the_press_is_in_time(rig, desk, form, command):
+    def make_way(rect):  # the last thing that happens before the press
+        rig.engine.stop()
+        rig.engine.resume()
+
+    rig.stage.make_way = make_way
+    assert "pressed stop" in rig(*command).text
+    assert not desk.log
+
+
+def test_nothing_is_said_after_a_stop(rig, desk, form):
+    rig.engine.stop()
+    assert not rig("say", "Done", "--aloud").ok
+    assert not rig.stage.said
+
+
+def test_without_the_watcher_it_looks_but_does_not_act(rig, desk, form):
+    rig.watcher.problem = "Windows refused"
+    for command in (["click", "Save"], ["click", "Save", "--quiet"], ["type", "Hello"], ["key", "enter"], ["scroll", "down"]):
+        reply = rig(*command)
+        assert not reply.ok
+        assert "Windows refused" in reply.text
+    assert not desk.log
+    assert rig("look").ok
+    assert rig("point", "Save").ok
+
+
 def test_stop_in_the_middle_of_typing(rig, desk, form):
     desk.focus = named(desk, form, "Name", "field")
     rig.hands.before_char = lambda n: rig.engine.stop() if n == 4 else None
