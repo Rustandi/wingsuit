@@ -28,13 +28,18 @@ def grab(rect: Rect) -> Image.Image:
 
 
 def take(rect: Rect, max_side: int = MAX_SIDE, marks: Iterable[tuple[int, Rect]] = (),
-         hide: Iterable[Rect] = ()) -> Picture:
-    """*hide*: parts of the screen that are blacked out."""
+         layers: Iterable[tuple[Rect, bool]] | None = None) -> Picture:
+    """*layers*: parts of the screen, back to front, and whether each may be seen. What is in none of them is black.
+    Without layers everything may be seen."""
     rect = rect.meet(win32.virtual_screen()) or rect
     image = grab(rect)
-    for part in hide:
-        if seen := part.meet(rect):
-            image.paste((0, 0, 0), (seen.x - rect.x, seen.y - rect.y, seen.right - rect.x, seen.bottom - rect.y))
+    if layers is not None:  # before anything is made smaller, which would mix a pixel with its neighbours
+        mask = Image.new("L", image.size, 0)
+        for part, shown in layers:
+            if seen := part.meet(rect):
+                mask.paste(255 if shown else 0,
+                           (seen.x - rect.x, seen.y - rect.y, seen.right - rect.x, seen.bottom - rect.y))
+        image = Image.composite(image, Image.new("RGB", image.size), mask)
     scale = min(1.0, max_side / max(image.size))
     if scale < 1:
         image = image.resize((round(image.width * scale), round(image.height * scale)), Image.Resampling.LANCZOS)

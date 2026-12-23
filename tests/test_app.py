@@ -16,7 +16,7 @@ from PySide6.QtCore import QEvent, QObject
 from PySide6.QtWidgets import QApplication
 
 from wingsuit import app as module
-from wingsuit import win32
+from wingsuit import config, win32
 from wingsuit.capture import Picture
 from wingsuit.engine import Mark, Reply
 from wingsuit.freehand import FreehandError
@@ -72,7 +72,7 @@ class FakeEngine:
         self.stage, self.settings, self.halt, self.last_front = stage, settings, threading.Event(), 0
         self.hands = type("Hands", (), {})()
         self.commands = []
-        self.stops, self.resumed = 0, 0
+        self.stops, self.resumed, self.told = 0, 0, 0
         self.command = threading.local()
 
     def run(self, argv, session="", gone=None):
@@ -86,6 +86,9 @@ class FakeEngine:
     def resume(self):
         self.halt.clear()
         self.resumed += 1
+
+    def settings_changed(self):
+        self.told += 1
 
     def began(self):
         return getattr(self.command, "stops", self.stops)
@@ -157,6 +160,7 @@ def qt():
 @pytest.fixture
 def app(qt, monkeypatch, tmp_path):
     monkeypatch.setenv("WINGSUIT_HOME", str(tmp_path))
+    config.save({**config.DEFAULTS, "scope": "window"})
     FakeFreehand.made = []
     for name, fake in (("Freehand", FakeFreehand), ("Engine", FakeEngine), ("Ear", FakeEar), ("Mouth", FakeMouth),
                        ("Watcher", Watch)):
@@ -761,3 +765,61 @@ def test_another_model_starts_another_conversation(app):
     assert app.freehand is not first
     until(lambda: app.freehand.started)
     assert app.freehand.started[0][1:] == ("claude-haiku-5-5", "low")
+
+
+@pytest.mark.parametrize(("scope", "commands", "sent"), [
+    ("none", [], ("Hi", [])),
+    ("controls", [["look"]], ("Hi\n\n<screen>\nthe list\n</screen>", [])),
+    ("display", [["look", "--picture"]], ("Hi\n\n<screen>\nthe list\n</screen>", [b"jpeg"])),
+])
+def test_a_message_carries_only_what_is_shared(app, scope, commands, sent):
+    app.bar.scope_chosen.emit(scope)
+    app.send("Hi")
+    until(lambda: app.freehand.sent)
+    assert [argv for argv, _ in app.engine.commands] == commands
+    assert app.freehand.sent == [sent]
+
+
+def test_another_scope_is_shown_kept_and_told_to_the_engine(app):
+    app.stage.show(Mark("circle", Rect(10, 10, 50, 20)))
+    until(lambda: app.overlay.drawn)
+    app.bar.scope_chosen.emit("controls")
+    assert "Controls only" in app.bar.scope_button.text()
+    assert config.load()["scope"] == "controls"
+    assert app.engine.told == 1
+    assert not app.overlay.drawn
+    app.bar.mode_chosen.emit("show")
+    assert app.engine.told == 1
+
+
+def test_saving_other_settings_does_not_bring_an_old_scope_back(app):
+    app.open_settings()
+    window = app.settings_window
+    app.bar.scope_chosen.emit("none")
+    window._save()
+    assert app.settings["scope"] == "none"
+    rest()
+    app.open_settings()
+    window = app.settings_window
+    window.scope.setCurrentIndex(window.scope.findData("controls"))
+    window._save()
+    assert app.settings["scope"] == "controls"
+
+
+def test_somebody_who_never_chose_is_told_once(qt, app, tmp_path):
+    for saved, told in (('{"picture": true}', True), (None, False)):
+        if saved:
+            (tmp_path / "config.json").write_text(saved, encoding="utf-8")
+        again = module.App()
+        assert again.settings["scope"] == "controls"
+        assert ("takes no pictures" in again.bar.reply_box.toPlainText()) is told
+        again.tray.hide()
+        again.bar.hide()
+
+
+def test_a_long_model_name_is_shortened_and_told_in_full(app):
+    name = "openrouter/anthropic/claude-opus-5-6"
+    app.bar.describe("ask", "controls", name, "medium", "ctrl+alt+space")
+    assert name not in app.bar.model_button.text()
+    assert app.bar.model_button.text().endswith("medium")
+    assert name in app.bar.model_button.toolTip()

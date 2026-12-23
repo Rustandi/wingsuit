@@ -19,6 +19,7 @@ from wingsuit.uia import Control
 from wingsuit.win32 import Monitor, Rect, Window
 
 SCREEN = Rect(0, 0, 1920, 1080)
+TAKE = capture.take  # the real one
 
 
 class Desk:
@@ -27,6 +28,9 @@ class Desk:
         self.controls: dict[int, list[Control]] = {}
         self.owners: dict[int, int] = {}
         self.popups: set[int] = set()  # windows without a title bar
+        self.glass: set[int] = set()  # windows that what is behind them may shine through
+        self.ghosts: set[int] = set()  # overlays that are looked and clicked through
+        self.mute: set[int] = set()  # windows that do not say where their password fields are
         self.admin: set[int] = set()  # processes that run as administrator
         self.log: list[tuple[Any, ...]] = []  # what the hands did
         self.typed = ""
@@ -94,6 +98,10 @@ class FakeReader:
     def refresh(self, c: Control) -> Control | None:
         now = self._real(c)
         return replace(now, n=c.n) if now else None
+
+    def passwords(self, hwnds: Any) -> dict[int, list[Rect] | None]:
+        return {h: None if h in self.desk.mute else [c.rect for c in self.desk.controls.get(h, []) if c.password]
+                for h in hwnds}
 
     def at(self, x: int, y: int) -> Control | None:
         return self.desk.at(x, y)
@@ -218,7 +226,7 @@ class Rig:
 
     def __init__(self, desk: Desk) -> None:
         self.desk, self.stage, self.watcher, self.hands = desk, FakeStage(), FakeWatcher(), FakeHands(desk)
-        self.settings = {**DEFAULTS, "private": list(DEFAULTS["private"])}
+        self.settings = {**DEFAULTS, "scope": "display", "private": list(DEFAULTS["private"])}
         self.engine = Engine(self.stage, self.watcher, self.settings, FakeReader(desk), self.hands, object())
 
     def __call__(self, *argv: str, who: str = "a") -> Reply:
@@ -229,8 +237,8 @@ class Rig:
 def desk(monkeypatch: pytest.MonkeyPatch) -> Desk:
     d = Desk()
 
-    def take(rect: Rect, max_side: int = 1568, marks: Any = (), hide: Any = ()) -> Picture:
-        d.pictures.append({"rect": rect, "marks": list(marks), "hide": list(hide)})
+    def take(rect: Rect, max_side: int = 1568, marks: Any = (), layers: Any = ()) -> Picture:
+        d.pictures.append({"rect": rect, "marks": list(marks), "layers": list(layers)})
         scale = min(1.0, max_side / max(rect.w, rect.h))
         return Picture(b"jpeg", (round(rect.w * scale), round(rect.h * scale)), rect)
 
@@ -243,6 +251,8 @@ def desk(monkeypatch: pytest.MonkeyPatch) -> Desk:
         "root": lambda h: h,
         "owner": lambda h: d.owners.get(h, h),
         "is_popup": lambda h: h in d.popups,
+        "see_through": lambda h: h in d.glass or h in d.ghosts,
+        "click_through": lambda h: h in d.ghosts,
         "window": d.find,
         "windows": mine,
         "out_of_reach": lambda pid: pid in d.admin,

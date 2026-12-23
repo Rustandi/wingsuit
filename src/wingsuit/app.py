@@ -26,9 +26,10 @@ from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 from wingsuit import cli, config, link, theme, win32
 from wingsuit.bar import Bar, Question
 from wingsuit.config import SHORTCUTS
-from wingsuit.engine import STOPPED, Engine, Mark
+from wingsuit.engine import STOPPED, Engine, Mark, Reply
 from wingsuit.freehand import Freehand, FreehandError
 from wingsuit.overlay import Overlay
+from wingsuit.policy import Policy
 from wingsuit.voice import Ear, Mouth, VoiceError
 from wingsuit.watch import Watcher
 from wingsuit.win32 import Rect
@@ -159,10 +160,18 @@ class App(QObject):
         self.watcher.ready.wait(3)
         self.bar.recordable = self.settings["recordable"]
         self.describe()
+        notes = []
         if self.watcher.problem:
             log.error("The person cannot be noticed: %s", self.watcher.problem)
-            self.bar.reply("Wingsuit cannot notice when you take over or press Esc twice, so it will not use the mouse "
-                           f"or keyboard: {self.watcher.problem}. Restart Wingsuit to try again.")
+            notes.append("Wingsuit cannot notice when you take over or press Esc twice, so it will not use the mouse "
+                         f"or keyboard: {self.watcher.problem}. Restart Wingsuit to try again.")
+        if not config.scope_chosen():
+            notes.append("Wingsuit sees the names, text and values of controls in the active window, and takes no "
+                         "pictures. To let it send pictures too, choose **This window** under **Sees** below.")
+            with contextlib.suppress(OSError):
+                config.save(self.settings)  # said once
+        if notes:
+            self.bar.reply("\n\n".join(notes))
             self.bar.open(focus=False)
 
     def _connect(self) -> None:
@@ -182,6 +191,7 @@ class App(QObject):
         bar.allowed.connect(self.allow)
         bar.talk.connect(self.talk)
         bar.mode_chosen.connect(lambda mode: self.change({**self.settings, "mode": mode}))
+        bar.scope_chosen.connect(lambda scope: self.change({**self.settings, "scope": scope}))
         bar.chosen.connect(lambda what: {"new": self.new, "outside": self.show_steps,
                                          "settings": self.open_settings}[what]())
         self.event.connect(self.on_event)
@@ -265,7 +275,7 @@ class App(QObject):
 
     # ---- the bar --------------------------------------------------------------------------------------------------------
     def describe(self) -> None:
-        self.bar.describe(self.settings["mode"], self.settings["model"], self.settings["effort"], self.watcher.hotkey)
+        self.bar.describe(self.settings["mode"], self.settings["scope"], self.settings["model"], self.settings["effort"], self.watcher.hotkey)
 
     def open(self) -> None:
         self.engine.note_front()
@@ -358,9 +368,14 @@ class App(QObject):
                 self._wait(freehand.idle.wait, 20, stops)  # a turn that was just stopped takes a moment to end
                 if stops != self.engine.stops:
                     return
-                seen = self.engine.run(["look", "--picture"] if self.settings["picture"] else ["look"], session)
-                text = f"{words}\n\n<screen>\n{seen.text}\n</screen>"
-                pictures = [seen.picture.data] if seen.picture else []
+                if Policy.of(self.settings).sees:
+                    seen = Reply("", ok=False)
+                    if Policy.of(self.settings).pictures():
+                        seen = self.engine.run(["look", "--picture"], session)
+                    if not seen.ok:  # no picture, for whatever reason: the list says less, and never more
+                        seen = self.engine.run(["look"], session)
+                    text = f"{words}\n\n<screen>\n{seen.text}\n</screen>"
+                    pictures = [seen.picture.data] if seen.picture else []
             if stops != self.engine.stops:
                 return
             self.turn = stops
@@ -618,6 +633,9 @@ class App(QObject):
         old = dict(self.settings)
         self.settings.update(new)  # the engine reads the same dictionary
         config.save(self.settings)
+        if any(self.settings[k] != old[k] for k in ("scope", "private")):
+            self.engine.settings_changed()
+            self.overlay.clear()
         if new["shortcut"] != old["shortcut"]:
             self.watcher.use_hotkeys([new["shortcut"], *SHORTCUTS])
             QTimer.singleShot(200, self.describe)

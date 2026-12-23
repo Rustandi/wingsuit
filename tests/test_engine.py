@@ -67,11 +67,11 @@ def test_each_conversation_has_its_own_numbers(rig, desk, form):
     assert "There is no 3 in your lists" in rig("click", "3", who="b").text
 
 
-def test_a_picture_leaves_out_private_windows(rig, desk, form):
+def test_a_picture_leaves_out_private_windows(rig, desk, form, monkeypatch):
     vault = desk.window("Vault - Bitwarden", "Bitwarden.exe", Rect(700, 100, 300, 300))
-    desk.raise_(form.hwnd)
+    monkeypatch.setattr(win32, "foreground", lambda: form.hwnd)
     assert rig("look", "--picture").picture
-    assert desk.pictures[-1]["hide"] == [vault.rect]
+    assert desk.pictures[-1]["layers"][-1] == (vault.rect, False)
 
 
 def test_a_private_window_is_not_read_or_used(rig, desk):

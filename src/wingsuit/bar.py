@@ -5,7 +5,7 @@ from __future__ import annotations
 import threading
 from dataclasses import dataclass, field
 
-from PySide6.QtCore import QPoint, QRectF, QSize, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QPoint, QRectF, QSize, Qt, QTimer, QUrl, Signal, SignalInstance
 from PySide6.QtGui import (
     QAction,
     QColor,
@@ -33,15 +33,20 @@ from PySide6.QtWidgets import (
 )
 
 from wingsuit import theme, win32
-from wingsuit.config import MODES
+from wingsuit.config import MODES, SCOPES
 from wingsuit.overlay import hide_from_capture
 from wingsuit.win32 import Rect
 
 MARGIN = 22  # room for the shadow
 WIDTH = 600
 REPLY_MAX = 340
+MODEL_MAX = 125  # a longer name would squeeze the buttons beside it
 MODE_HELP = {"ask": "Asks you before it sends, pays or deletes", "show": "Points and explains, never clicks",
              "free": "Acts without asking you"}
+SCOPE_HELP = {"none": "It only gets your words", "controls": "Names, text and values, but no pictures",
+              "window": "Also pictures of the active window", "display": "Also pictures of everything on the screen"}
+SCOPE_NOTE = ("What Wingsuit may see and pass on to your model. Text in controls leaves this PC too.\n"
+              "Freehand's own shell is separate, and is not limited by this.")
 
 
 @dataclass(eq=False)
@@ -164,6 +169,7 @@ class Bar(QWidget):
     allowed = Signal()
     talk = Signal()  # the microphone button: start, or stop and send
     mode_chosen = Signal(str)
+    scope_chosen = Signal(str)
     chosen = Signal(str)  # "new", "outside", "settings"
 
     def __init__(self) -> None:
@@ -247,18 +253,13 @@ class Bar(QWidget):
 
         foot = QHBoxLayout()
         foot.setSpacing(2)
-        self.mode_button = QPushButton(objectName="chip")
-        self.mode_button.setToolTip("What it may do")
-        menu = QMenu(self)
-        for mode, name in MODES.items():
-            action = QAction(f"{name}  ·  {MODE_HELP[mode]}", menu)
-            action.triggered.connect(lambda _=False, m=mode: self.mode_chosen.emit(m))
-            menu.addAction(action)
-        self.mode_button.setMenu(menu)
+        self.mode_button = self._chip("What it may do", MODES, MODE_HELP, self.mode_chosen)
+        self.scope_button = self._chip(SCOPE_NOTE, SCOPES, SCOPE_HELP, self.scope_chosen)
         self.model_button = QPushButton(objectName="chip")
         self.model_button.setToolTip("Model, voice and other settings")
         self.model_button.clicked.connect(lambda: self.chosen.emit("settings"))
         foot.addWidget(self.mode_button)
+        foot.addWidget(self.scope_button)
         foot.addWidget(self.model_button)
         foot.addStretch(1)
         self.icons = [self.mic]
@@ -277,6 +278,17 @@ class Bar(QWidget):
         for button in self.findChildren(QPushButton):
             button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         self._written()
+
+    def _chip(self, tip: str, names: dict[str, str], tips: dict[str, str], chosen: SignalInstance) -> QPushButton:
+        button = QPushButton(objectName="chip")
+        button.setToolTip(tip)
+        menu = QMenu(self)
+        for key, name in names.items():
+            action = QAction(f"{name}  ·  {tips[key]}", menu)
+            action.triggered.connect(lambda _=False, k=key: chosen.emit(k))
+            menu.addAction(action)
+        button.setMenu(menu)
+        return button
 
     def retheme(self) -> None:
         t = theme.current()
@@ -398,9 +410,14 @@ class Bar(QWidget):
             self.field.setPlainText(text)
 
     # ---- what it shows --------------------------------------------------------------------------------------------------
-    def describe(self, mode: str, model: str, effort: str, shortcut: str) -> None:
+    def describe(self, mode: str, scope: str, model: str, effort: str, shortcut: str) -> None:
         self.mode_button.setText(f"{MODES[mode]} ▾")
-        self.model_button.setText("  ·  ".join(filter(None, [model or "Freehand's model", effort])))
+        self.scope_button.setText(f"Sees: {SCOPES[scope]} ▾")
+        self.scope_button.setAccessibleName(f"What Wingsuit may see: {SCOPES[scope]}")
+        name = model or "Freehand's model"
+        short = self.model_button.fontMetrics().elidedText(name, Qt.TextElideMode.ElideMiddle, MODEL_MAX)
+        self.model_button.setText("  ·  ".join(filter(None, [short, effort])))
+        self.model_button.setToolTip(f"{name}\nModel, voice and other settings")
         self.shortcut = " + ".join(k.capitalize() for k in shortcut.split("+"))
         self.listen("")
 
