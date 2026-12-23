@@ -31,7 +31,8 @@ EXTENDED = {0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2C, 0x2D, 0x2E, 0x
 
 
 BEYOND = "\U00010000-\U0010ffff"  # emoji and other characters that Windows sends in two halves
-PART = re.compile(f"[{BEYOND}]{{1,6}}|[^{BEYOND}]{{1,6}}")
+# A line break or a tab ends a part, because the rest may then go to another field.
+PART = re.compile(f"[{BEYOND}]{{1,6}}|[^{BEYOND}\n\t]{{0,5}}[\n\t]|[^{BEYOND}\n\t]{{1,6}}")
 
 
 class BadKey(ValueError):
@@ -97,8 +98,13 @@ def mouse_event(flags: int, x: int = 0, y: int = 0, data: int = 0) -> INPUT:
     return INPUT(type=0, mi=MOUSEINPUT(x, y, data & 0xFFFFFFFF, flags, 0, TAG))
 
 
+def always() -> None:
+    pass
+
+
 class Hands:
-    """*gate* runs before every event and raises to stop: the person took over, or pressed stop."""
+    """*gate* runs before every event and raises to stop: the person took over, or pressed stop. *ready* is the last look
+    at the target: it runs just before the event that counts, after the mouse has travelled, and raises when it is wrong."""
 
     def __init__(self, gate: Callable[[], None] = lambda: None, pace: float = 1.0) -> None:
         self.gate = gate
@@ -107,7 +113,10 @@ class Hands:
         self.written = 0  # characters of the last write() that went out, also when it was interrupted
 
     def _send(self, *events: INPUT) -> None:
-        if win32.send(*events) != len(events):
+        sent = win32.send(*events)
+        if sent != len(events):
+            if held := [e for e in events[sent:] if e.type == 1 and e.ki.dwFlags & KEY_UP] if sent else []:
+                win32.send(*held)  # a key that did go down must not stay down
             raise OSError("Windows did not accept the input; another program may be blocking it")
 
     def move(self, x: int, y: int) -> None:
@@ -137,9 +146,11 @@ class Hands:
             for vk in reversed(pressed):
                 win32.send(key_event(vk, True))
 
-    def click(self, x: int, y: int, button: str = "left", count: int = 1, hold: list[int] | None = None) -> None:
+    def click(self, x: int, y: int, button: str = "left", count: int = 1, hold: list[int] | None = None,
+              ready: Callable[[], None] = always) -> None:
         self.move(x, y)
         time.sleep(0.02)
+        ready()
         self.gate()
         down, up = BUTTONS[button]
         with self.holding(hold or []):
@@ -149,8 +160,11 @@ class Hands:
                 win32.send(mouse_event(up))
                 time.sleep(0.04)
 
-    def drag(self, start: tuple[int, int], end: tuple[int, int]) -> None:
+    def drag(self, start: tuple[int, int], end: tuple[int, int], ready: Callable[[], None] = always,
+             landing: Callable[[], None] = always) -> None:
+        """*landing* is the last look at the end, before the button is let go there."""
         self.move(*start)
+        ready()
         self.gate()
         self._send(mouse_event(BUTTONS["left"][0]))
         try:
@@ -158,21 +172,25 @@ class Hands:
             self.move((start[0] * 4 + end[0]) // 5, (start[1] * 4 + end[1]) // 5)  # far enough to start the drag
             self.move(*end)
             time.sleep(0.08)
+            landing()
+            self.gate()
         except BaseException:
             win32.send(key_event(ESC), key_event(ESC, True))  # Esc drops nothing where the pointer happens to be
             raise
         finally:
             win32.send(mouse_event(BUTTONS["left"][1]))
 
-    def scroll(self, notches: int, sideways: bool = False) -> None:
+    def scroll(self, notches: int, sideways: bool = False, ready: Callable[[], None] = always) -> None:
         for _ in range(abs(notches)):
+            ready()
             self.gate()
             self._send(mouse_event(HWHEEL if sideways else WHEEL, data=120 if notches > 0 else -120))
             time.sleep(0.012 + 0.012 * self.pace)
 
-    def press(self, chord: str, times: int = 1) -> None:
+    def press(self, chord: str, times: int = 1, ready: Callable[[], None] = always) -> None:
         keys = parse_chord(chord)
         for _ in range(times):
+            ready()
             self.gate()
             with self.holding(keys):
                 time.sleep(0.015)
@@ -186,9 +204,10 @@ class Hands:
             part = match[0]
             if self.written and part[0] > "\uffff":
                 time.sleep(0.05)  # Qt puts these in at once, ahead of letters that still wait in its queue
-            self.gate()
+            self.gate()  # first, as a person who took over is waited for
             if not there():
                 return
+            self.gate()  # and again, as asking the app took a moment
             self._send(*text_events(part, newline))
             self.written += len(part)
             time.sleep(0.008)

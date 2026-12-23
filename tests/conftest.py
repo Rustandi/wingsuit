@@ -15,6 +15,7 @@ from wingsuit import capture, engine, win32
 from wingsuit.capture import Picture
 from wingsuit.config import DEFAULTS
 from wingsuit.engine import Engine, Mark, Reply
+from wingsuit.inputs import always
 from wingsuit.uia import Control
 from wingsuit.win32 import Monitor, Rect, Window
 
@@ -37,6 +38,7 @@ class Desk:
         self.mouse = (0, 0)
         self.focus: Control | None = None
         self.on_click: dict[str, Callable[[], None]] = {}
+        self.on_key: dict[str, Callable[[], None]] = {}
         self.pictures: list[dict[str, Any]] = []
         self._ids = itertools.count(1)
 
@@ -136,30 +138,46 @@ class FakeHands:
         self.desk, self.pace, self.written = desk, 1.0, 0
         self.gate: Callable[[], None] = lambda: None
         self.before_char: Callable[[int], None] = lambda n: None
+        self.travel: Callable[[], None] = always  # what happens while the mouse is on its way
+        self.carry: Callable[[], None] = always  # and while something is dragged
 
     def move(self, x: int, y: int) -> None:
         self.gate()
         self.desk.mouse = (x, y)
         self.desk.log.append(("move", x, y))
 
-    def click(self, x: int, y: int, button: str = "left", count: int = 1, hold: list[int] | None = None) -> None:
+    def click(self, x: int, y: int, button: str = "left", count: int = 1, hold: list[int] | None = None,
+              ready: Callable[[], None] = always) -> None:
+        self.travel()
+        ready()
         self.gate()
         self.desk.mouse = (x, y)
         c = self.desk.at(x, y)
         self.desk.log.append(("click", c.name if c else (x, y), button, count))
         self.desk.clicked(c)
 
-    def drag(self, start: tuple[int, int], end: tuple[int, int]) -> None:
+    def drag(self, start: tuple[int, int], end: tuple[int, int], ready: Callable[[], None] = always,
+             landing: Callable[[], None] = always) -> None:
+        self.travel()
+        ready()
         self.gate()
+        self.carry()
+        landing()
         self.desk.log.append(("drag", start, end))
 
-    def scroll(self, notches: int, sideways: bool = False) -> None:
+    def scroll(self, notches: int, sideways: bool = False, ready: Callable[[], None] = always) -> None:
+        self.travel()
+        ready()
         self.gate()
         self.desk.log.append(("scroll", notches, sideways))
 
-    def press(self, chord: str) -> None:
+    def press(self, chord: str, ready: Callable[[], None] = always) -> None:
+        self.travel()
+        ready()
         self.gate()
         self.desk.log.append(("key", chord))
+        if chord in self.desk.on_key:
+            self.desk.on_key[chord]()
 
     def write(self, text: str, there: Callable[[], bool], newline: tuple[int, ...]) -> None:
         self.written = 0
@@ -169,6 +187,7 @@ class FakeHands:
             self.gate()
             if not there():
                 return
+            self.gate()
             self.desk.typed += ch
             self.written += 1
 

@@ -29,7 +29,7 @@ _CHAT_APPS = re.compile(r"whatsapp|telegram|signal|discord|slack|teams|messenger
                         r"google chat|instagram|messages", re.IGNORECASE)
 _MAIL_AND_SOCIAL = re.compile(r"gmail|outlook|thunderbird|\bmail\b|linkedin|facebook|\bx\b|twitter|reddit|github", re.IGNORECASE)
 _SEARCH = re.compile(r"search|find|jump|filter|cari|buscar|suche|recherch|zoek|address", re.IGNORECASE)
-DELETE = 0x2E
+DELETE, SPACE = 0x2E, 0x20
 
 
 def risky_label(name: str, around: Iterable[str] = ()) -> bool:
@@ -51,6 +51,11 @@ def keys_send(keys: Sequence[int], exe: str, title: str, field: str) -> bool:
     if list(keys) == [ENTER]:
         return is_chat(exe, title)
     return list(keys) == [CTRL, ENTER] and (is_chat(exe, title) or bool(_MAIL_AND_SOCIAL.search(f"{exe} {title}")))
+
+
+def keys_press(keys: Sequence[int], role: str) -> bool:
+    """Whether this key does what a click on the control that has the keyboard would do."""
+    return list(keys) in ([ENTER], [SPACE]) and role in ("button", "link", "menu item")
 
 
 def keys_delete(keys: Sequence[int], exe: str) -> bool:

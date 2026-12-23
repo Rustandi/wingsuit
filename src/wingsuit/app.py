@@ -245,6 +245,8 @@ class App(QObject):
             self.visited.emit()
         reply = self.engine.run([str(a) for a in request["argv"]], session, gone)
         answer: dict[str, Any] = {"ok": reply.ok, "text": reply.text}
+        if reply.reason:
+            answer["reason"] = reply.reason
         if reply.picture:
             width, height = reply.picture.size
             answer["picture"] = {"jpeg": base64.b64encode(reply.picture.data).decode(),

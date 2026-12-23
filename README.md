@@ -98,6 +98,11 @@ As of 23 December 2026, from OpenAI's documentation and the source code of
   cannot tell when you, or the app itself, moved things inside a window of the same size.
 - It cannot recognise secrets that are not in a password field, such as a key in a text file or a password an app shows as
   plain text. See-through overlays on top of a window, such as a frame counter, are part of its picture.
+- A yes counts once, for 20 seconds, and only for what you were asked about. When the window, the button or what is filled
+  in changes, nothing is sent and you are asked again. It compares what the app tells Windows; what an app only draws,
+  such as text on a canvas, can change unnoticed.
+- Just before each click, key and few letters it looks again whether the right window and field are there. Between that
+  look and the press there is still a very short moment.
 - Stop cannot take back a click or key that Windows already has, or what an app does because of it.
 - In a program that does not tell Windows about its controls, such as a game, it can only go by the picture.
 - It has been tried on one PC, with Windows 11 and one screen at 100 %.
