@@ -1,0 +1,940 @@
+"""Runs Wingsuit's commands: finds what is meant, asks the person when it should, acts, and says what changed."""
+
+from __future__ import annotations
+
+import argparse
+import difflib
+import os
+import re
+import shlex
+import threading
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path, PureWindowsPath
+from typing import Any, Protocol
+
+from wingsuit import capture, safety, win32
+from wingsuit.apps import Apps, plain
+from wingsuit.capture import Picture
+from wingsuit.config import PACES
+from wingsuit.inputs import ENTER, SHIFT, BadKey, Hands, modifiers_down, parse_chord
+from wingsuit.uia import Control, Reader, Unreadable, shorten
+from wingsuit.win32 import Rect, Window
+
+RESUME_AFTER_S = 1.2  # how long the person's hands must rest before Wingsuit goes on
+PERSON_LIMIT_S = 90
+DOUBLE_CLICK_S = win32.user32.GetDoubleClickTime() / 1000
+LINES = 150
+POINT = re.compile(r"(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)")
+POPUPS = {"#32768", "Xaml_WindowedPopupClass", "ComboLBox"}
+
+
+class Refused(Exception):
+    """Nothing was done, and why: the model reads this."""
+
+
+class Stopped(Refused):
+    pass
+
+
+class News(Refused):
+    """The person sent this conversation a message that its model has not read yet."""
+
+    def __init__(self, so_far: str = "") -> None:
+        super().__init__(f"{so_far}The person has just written to you, so Wingsuit stopped here. Their message comes as "
+                         "soon as this bash command ends: run nothing more in it.")
+
+
+class TakenOver(Exception):
+    """The person moved the mouse or pressed a key just before Wingsuit was going to."""
+
+
+@dataclass
+class Mark:
+    """Something drawn over the screen."""
+    kind: str  # point, circle, box, spotlight, arrow, text, draw
+    rect: Rect | None = None
+    points: tuple[tuple[int, int], ...] = ()
+    text: str = ""
+    color: str = ""
+    back: str = ""
+    size: int = 0
+    seconds: float = 0
+    control: Control | None = None  # what it belongs to: it follows this, and goes when this goes
+    hwnd: int = 0
+    frame: Rect | None = None
+
+
+@dataclass
+class Reply:
+    text: str
+    picture: Picture | None = None
+    ok: bool = True
+
+
+@dataclass
+class Spot:
+    point: tuple[int, int]
+    label: str
+    rect: Rect | None = None
+    control: Control | None = None
+    hwnd: int = 0
+
+
+class Stage(Protocol):
+    """The visible side: the overlay and the bar. Called from any thread."""
+
+    def show(self, mark: Mark) -> None: ...
+    def clear(self) -> None: ...
+    def say(self, text: str, aloud: bool) -> None: ...
+    def doing(self, text: str) -> None: ...
+    def person(self, busy: bool) -> None: ...
+    def typing(self) -> bool: ...  # the person is writing or saying a message to Wingsuit
+    def make_way(self, rect: Rect) -> None: ...
+    def ask(self, question: str, detail: str, halted: Callable[[], bool]) -> str: ...  # "yes", "no" or "late"
+
+
+@dataclass
+class Client:
+    """What one conversation has been told, so its numbers keep meaning the same thing."""
+    numbers: dict[Any, int] = field(default_factory=dict)
+    controls: dict[int, Control] = field(default_factory=dict)
+    lines: dict[int, str] = field(default_factory=dict)
+    hwnd: int = 0
+    picture: Picture | None = None
+    count: int = 0
+
+    def number(self, found: list[Control]) -> None:
+        for c in found:
+            key = c.key or (c.role, c.name, c.rect)
+            if key not in self.numbers:
+                self.count += 1  # never used again for something else
+                self.numbers[key] = self.count
+            c.n = self.numbers[key]
+            self.controls[c.n] = c
+        if len(self.controls) > 8000:
+            for n in sorted(self.controls)[:4000]:
+                del self.controls[n]
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message: str) -> Any:
+        raise Refused(f"{message}\n{self.format_usage().strip()}")
+
+
+def commands() -> Parser:
+    top = Parser(prog="wingsuit", add_help=False)
+    subs = top.add_subparsers(dest="command", required=True, metavar="COMMAND")
+
+    def add(name: str, *args: Any, confirm: bool = False) -> Parser:
+        p = subs.add_parser(name, add_help=False)
+        for names, options in args:
+            p.add_argument(*names.split(), **options)
+        if confirm:
+            p.add_argument("--confirm", metavar="WHAT_WILL_HAPPEN", default="")
+        return p
+
+    flag: dict[str, Any] = {"action": "store_true"}
+    words: dict[str, Any] = {"nargs": "+"}
+    style = [("--color", {"default": ""}), ("--back", {"default": ""}), ("--size", {"type": int, "default": 0}),
+             ("--seconds", {"type": float, "default": 0})]
+    add("look", ("--picture", flag), ("--marks", flag), ("--screen", flag), ("--all", flag),
+        ("--zoom", {"metavar": "X,Y,W,H", "default": ""}))
+    add("read", ("target", {"nargs": "*"}), ("--max", {"type": int, "default": 6000}))
+    add("find", ("text", words))
+    add("windows")
+    add("status")
+    add("click", ("target", words), ("--double", flag), ("--right", flag), ("--middle", flag),
+        ("--hold", {"default": ""}), ("--quiet", flag), confirm=True)
+    add("hover", ("target", words))
+    add("type", ("text", words), ("--into", {"default": ""}), ("--replace", flag), ("--enter", flag), confirm=True)
+    add("key", ("keys", words), ("--times", {"type": int, "default": 1}), confirm=True)
+    add("scroll", ("direction", {"choices": ["up", "down", "left", "right"]}),
+        ("amount", {"type": int, "nargs": "?", "default": 5}), ("--at", {"default": ""}))
+    add("drag", ("start", {}), ("end", {}), confirm=True)
+    add("open", ("name", words), ("--new", flag))
+    add("focus", ("name", words))
+    add("wait", ("seconds", {"type": float, "nargs": "?", "default": None}), ("--for", {"dest": "until", "default": ""}),
+        ("--gone", {"default": ""}))
+    for kind in ("point", "circle", "box", "spotlight"):
+        add(kind, ("target", {}), ("text", {"nargs": "*"}),
+            ("--wait", {"type": float, "nargs": "?", "const": 90.0, "default": 0}), *style)
+    add("arrow", ("start", {}), ("end", {}), ("text", {"nargs": "*"}), *style)
+    add("write", ("at", {}), ("text", words), *style)
+    add("draw", ("points", words), *style)
+    add("clear")
+    add("say", ("text", words), ("--aloud", flag))
+    add("do", ("lines", words))
+    return top
+
+
+PARSER = commands()
+DRAWING = {"point", "circle", "box", "spotlight", "arrow", "write", "draw"}
+AT_ONCE = {"clear", "say", "status", "windows"}  # never wait for a command that is still running
+
+
+def split(line: str) -> list[str]:
+    """A line of `do`, split like a shell would, except that a backslash is only a backslash (C:\\new)."""
+    lexer = shlex.shlex(line, posix=True)
+    lexer.whitespace_split, lexer.escape, lexer.commenters = True, "", ""
+    try:
+        return list(lexer)
+    except ValueError as exc:
+        raise Refused(f"{exc}: {line}") from None
+
+
+def bare(name: str) -> str:
+    """A label without what is decoration: `Save as…  Ctrl+S` is `save as`."""
+    name = re.sub(r"\s*[(\t]?(?:(?:ctrl|alt|shift|win)\+)+\S+\)?$", "", name.strip(), flags=re.IGNORECASE)
+    return " ".join(name.casefold().replace("&", "").rstrip(".…: ").split())
+
+
+def matches(found: list[Control], text: str) -> list[Control]:
+    """The controls *text* could mean, best kind of match only: exact before beginning before containing, and
+    something to press before plain text."""
+    want = bare(text)
+    if not want:
+        return []
+    ranked: dict[int, list[Control]] = {}
+    for c in found:
+        name = bare(c.name)
+        rank = 0 if name == want else 2 if name.startswith(want) else 4 if want in name else None
+        if rank is not None:
+            ranked.setdefault(rank + (0 if c.active else 1), []).append(c)
+    if 1 in ranked and 0 not in ranked and 2 in ranked:
+        return ranked[2]  # the text beside a field has its exact name; the thing to press says a little more
+    return ranked[min(ranked)] if ranked else []
+
+
+class Engine:
+    def __init__(self, stage: Stage, watcher: Any, settings: dict[str, Any], reader: Any = None,
+                 hands: Any = None, apps: Any = None) -> None:
+        self.stage, self.watcher, self.settings = stage, watcher, settings
+        self.reader = reader or Reader()
+        self.hands = hands or Hands()
+        self.hands.gate = self.gate
+        self.apps = apps or Apps()
+        self.last_front = 0
+        self.clients: dict[str, Client] = {}
+        self.halt = threading.Event()
+        self._turn = threading.Lock()
+        self.unread: Callable[[str], bool] = lambda client_id: False  # is there News for this conversation?
+        self._who = ""  # the conversation whose command runs
+        self._gone: Callable[[], bool] = lambda: False
+        self._shared = False  # the person used the mouse or keyboard during this command
+        self._awake: set[int] = set()
+        self._clicked = (0.0, (0, 0), 0)  # when, where and in which window it clicked last
+
+    # ---- the person comes first --------------------------------------------------------------------------------------
+    def stop(self) -> None:
+        self.halt.set()
+
+    def resume(self) -> None:
+        self.halt.clear()
+
+    def running(self) -> bool:
+        return self._turn.locked()
+
+    def halted(self) -> bool:
+        return self.halt.is_set() or self._gone()
+
+    def alive(self) -> None:
+        if self.halt.is_set():
+            raise Stopped("The person pressed stop. Do nothing more on the screen until they ask you to.")
+        if self._gone():
+            raise Stopped("This command was cancelled.")
+
+    def heed(self) -> None:
+        """Between actions, and while waiting. One that is under way is finished: half of it would help nobody."""
+        self.alive()
+        if self.unread(self._who):
+            raise News
+
+    def gate(self) -> None:
+        self.alive()
+        if self.watcher.idle_for() < RESUME_AFTER_S:
+            raise TakenOver
+
+    def drive(self, step: Callable[[], Any]) -> Any:
+        """Do *step*. When the person takes the mouse or keyboard first, wait until they rest and start it over."""
+        limit = time.monotonic() + PERSON_LIMIT_S
+        while True:
+            self.let_person_finish(limit)
+            self.heed()  # what they did may have been writing a message
+            try:
+                return step()
+            except TakenOver:
+                continue
+
+    def let_person_finish(self, limit: float) -> None:
+        waited = False
+        try:
+            while self.watcher.idle_for() < RESUME_AFTER_S or modifiers_down() or self.stage.typing():
+                self.alive()
+                if time.monotonic() > limit:
+                    raise Refused(f"The person has been using the mouse and keyboard for {PERSON_LIMIT_S} seconds, so "
+                                  "nothing was done. Ask them whether to go on.")
+                if not waited:
+                    waited = self._shared = True
+                    self.stage.person(True)
+                time.sleep(0.05)
+        finally:
+            if waited:
+                self.stage.person(False)
+
+    def ask(self, question: str, detail: str = "") -> None:
+        if self.settings["mode"] == "free":
+            return
+        answer = self.stage.ask(question, detail, self.halted)
+        self.alive()
+        if answer != "yes":
+            raise Refused("The person did not answer, so nothing was done." if answer == "late" else
+                          "The person said no. Do not try it another way; ask them what they want instead.")
+        self.watcher.last_input = 0.0  # answering was not taking over
+
+    # ---- windows ----------------------------------------------------------------------------------------------------
+    def note_front(self) -> None:
+        """Called often: which window the person was in before they came to Wingsuit's own bar."""
+        hwnd = win32.foreground()
+        if hwnd and win32.pid_of(hwnd) != os.getpid():
+            self.last_front = win32.root(hwnd)
+
+    def front(self) -> Window:
+        self.note_front()
+        w = win32.window(self.last_front)
+        if w is None or w.minimized:
+            w = next((w for w in win32.windows() if not w.minimized), None)
+        if w is None:
+            raise Refused("No window is open. Use `open APP`.")
+        return w
+
+    def hold_front(self) -> Window:
+        """The active window, brought back in front when the bar has the keyboard."""
+        w = self.front()
+        if win32.out_of_reach(w.pid):
+            raise Refused(f'"{w.title}" runs as administrator, and Windows blocks input to it from Wingsuit. '
+                          "Ask the person to do this step.")
+        if not win32.activate(w.hwnd):
+            raise Refused(f'"{w.title}" could not be brought to the front.')
+        return w
+
+    def is_private(self, w: Window) -> bool:
+        return any(p.casefold() in f"{w.title} {w.exe}".casefold() for p in self.settings["private"] if p)
+
+    def refuse_private(self, w: Window) -> None:
+        if self.is_private(w):
+            raise Refused(f"The person keeps {w.exe} private: Wingsuit does not read, show or control it.")
+
+    def scope(self, w: Window) -> list[int]:
+        """The window, and in front of it the menus and drop-downs it has open."""
+        above = []
+        for other in win32.windows(untitled=True):
+            if other.hwnd == w.hwnd:
+                break
+            if not other.minimized and (other.cls in POPUPS or win32.owner(other.hwnd) == w.hwnd
+                                        or (other.pid == w.pid and (not other.title or win32.is_popup(other.hwnd)))):
+                above.append(other.hwnd)
+        return [*above, w.hwnd]
+
+    def window_named(self, text: str) -> Window | None:
+        want, best = plain(text), None
+        for w in win32.windows():
+            title, exe = plain(w.title), plain(PureWindowsPath(w.exe).stem)
+            rank = (0 if want in (title, exe) else 1 if title.startswith(want) or title.endswith(want)
+                    else 2 if want and want in title else None)
+            if rank is not None and (best is None or rank < best[0]):
+                best = (rank, w)
+        return best[1] if best else None
+
+    # ---- controls ---------------------------------------------------------------------------------------------------
+    def listing(self, client: Client, w: Window, everything: bool = False) -> list[Control]:
+        self.refuse_private(w)
+        found = self.reader.controls(self.scope(w), everything)
+        if w.hwnd not in self._awake and w.cls.startswith("Chrome_WidgetWin"):
+            self._awake.add(w.hwnd)
+            for _ in range(5):  # browsers and Electron apps build their list only once somebody asks for it
+                time.sleep(0.25)
+                before, found = len(found), self.reader.controls(self.scope(w), everything)
+                if len(found) <= before and len(found) > 12:
+                    break
+        # Qt lists what is in an open drop-down twice: in the window of the drop-down, which comes first, and in its own.
+        found = list({c.key or (c.role, c.name, c.rect): c for c in reversed(found)}.values())[::-1]
+        client.number(found)
+        return found
+
+    def report(self, client: Client, w: Window, found: list[Control], full: bool = False, limit: int = LINES) -> str:
+        """The list, or what is different from the one this conversation saw last."""
+        lines = {c.n: c.line() for c in found}
+        old = client.lines if client.hwnd == w.hwnd else {}
+        client.hwnd, client.lines = w.hwnd, lines
+        head = f'Window "{shorten(w.title)}" ({w.exe})'
+        new = [n for n in lines if n not in old]
+        gone = [n for n in old if n not in lines]
+        changed = [n for n in lines if n in old and old[n] != lines[n]]
+        if not full and old and len(new) + len(gone) <= max(12, len(lines) // 2):
+            if not (new or gone or changed):
+                return f"{head}: no control changed."
+            out = [f"{head}, what changed:", *(f"+ {lines[n]}" for n in new), *(f"~ {lines[n]}" for n in changed)]
+            return "\n".join(out + ([f"gone: {', '.join(map(str, gone))}"] if gone else []))
+        if not lines:
+            return (f"{head} publishes no controls. Use `look --picture` and X,Y targets.")
+        shown = list(lines.values())
+        if len(shown) > limit:
+            shown = [*shown[:limit], (f"… {len(shown) - limit} more. `find TEXT` searches all of them, "
+                                      "`look --all` lists them.")]
+        return "\n".join([head, *shown])
+
+    def spot(self, client: Client, target: str) -> Spot:
+        target = target.strip()
+        if m := POINT.fullmatch(target):
+            if client.picture is None:
+                raise Refused("X,Y targets are pixels in the latest picture, and there is none yet: "
+                              "run `look --picture`.")
+            x, y = client.picture.to_screen(float(m[1]), float(m[2]))
+            if not win32.virtual_screen().holds(x, y):
+                raise Refused(f"{target} is outside the picture ({client.picture.size[0]}x{client.picture.size[1]}).")
+            return Spot((x, y), target, hwnd=client.picture.hwnd)
+        if target.isdigit():
+            return self.at_control(client, self.numbered(client, int(target)))
+        w = self.front()
+        found = self.listing(client, w)
+        fits = matches(found, target)
+        if not fits:
+            fits = matches(self.listing(client, w, everything=True), target)
+        if not fits:
+            names = {bare(c.name): c.name for c in found if c.name and c.active}
+            near = [names[n] for n in difflib.get_close_matches(bare(target), names, 4, 0.5)]
+            raise Refused(f'Nothing called "{target}" in "{shorten(w.title)}".'
+                          + (f" Similar: {', '.join(near)}." if near else "") + " `look` lists what is there; scroll for more.")
+        if len(fits) > 1:
+            raise Refused(f'"{target}" could be any of these; use a number:\n'
+                          + "\n".join(c.line() for c in fits[:12]))
+        return self.at_control(client, fits[0])
+
+    def numbered(self, client: Client, n: int) -> Control:
+        known = client.controls.get(n)
+        if known is None:
+            raise Refused(f"There is no {n} in your lists. `look` gives the current numbers.")
+        now = self.reader.refresh(known)
+        if now is None or not (now.rect.w and now.rect.h):
+            w = win32.window(known.hwnd)
+            same = [c for c in (self.listing(client, w) if w else []) if (c.role, c.name, c.ident)
+                    == (known.role, known.name, known.ident)]
+            if len(same) != 1:
+                raise Refused(f'{n} ("{known.name}") is no longer there. `look` lists what is.')
+            return same[0]
+        client.controls[n] = now
+        if known.name and now.name != known.name:  # lists reuse a row for whatever was scrolled to
+            raise Refused(f'{n} was "{known.name}" and is now "{now.name}". If you still mean it, use {n} again.')
+        return now
+
+    def at_control(self, client: Client, c: Control) -> Spot:
+        if c.offscreen and self.reader.bring_into_view(c):
+            w = win32.window(c.hwnd)
+            capture.settle(w.rect if w else c.rect, 0.8)
+            c = self.reader.refresh(c) or c
+        w = win32.window(c.hwnd)
+        seen = c.rect.meet(w.rect) if w else c.rect
+        if seen is None or c.offscreen:
+            raise Refused(f'{c.n} ("{c.name}") is scrolled out of view. Scroll to it first.')
+        return Spot(knob(c, seen).center, c.name or f"{c.role} {c.n}", seen, c, c.hwnd)
+
+    def cover(self, spot: Spot) -> int:
+        """The window that a click on this spot would land in instead, or 0 when it reaches what was meant."""
+        top, want, c = win32.under(*spot.point), win32.root(spot.hwnd), spot.control
+        w = win32.window(want)
+        if top == want or w is None:
+            return 0
+        if win32.same_app(top, want) or top in self.scope(w):  # a menu, a list or a dialog of the same app
+            there = self.reader.at(*spot.point) if c else None
+            if c is None or (there and (there.key == c.key or (c.name and there.name == c.name))):
+                return 0
+            if c.role == "item" and win32.is_popup(top) and win32.frame(top).grow(2).meet(c.rect) == c.rect:
+                return 0  # in an open list Chromium says what is behind it
+        return top
+
+    def reach(self, spot: Spot) -> None:
+        """Make sure that a click on this spot lands on the thing that was meant."""
+        x, y = spot.point
+        self.stage.make_way(spot.rect or Rect(x - 20, y - 20, 40, 40))
+        want = win32.root(spot.hwnd) if spot.hwnd else 0
+        aim = win32.window(want or win32.under(x, y))
+        if aim:
+            if aim.pid == os.getpid():
+                raise Refused("That is Wingsuit itself. Only the person uses it.")
+            self.refuse_private(aim)
+            if win32.out_of_reach(aim.pid):
+                raise Refused(f'"{aim.title}" runs as administrator, and Windows blocks input to it from Wingsuit. '
+                              "Ask the person to do this step.")
+        if not want:
+            return
+        for attempt in range(2):
+            top = self.cover(spot)
+            if not top:
+                self.aim(spot)
+                return
+            if attempt == 0:
+                win32.activate(want)
+                time.sleep(0.12)
+        cover = win32.window(top)
+        raise Refused(f'"{spot.label}" is covered by {cover.title or cover.exe if cover else "another window"}.')
+
+    def aim(self, spot: Spot) -> None:
+        """Choose a point where the thing itself is. The middle of a row that is half scrolled away belongs to whatever
+        comes after the list."""
+        c, r = spot.control, spot.rect
+        if c is None or r is None or win32.under(*spot.point) != win32.root(c.hwnd):
+            return
+        others = ((0.5, 0.2), (0.5, 0.8), (0.2, 0.5), (0.8, 0.5))
+        point, other = self.reader.hit(c, [spot.point, *((r.x + int(r.w * x), r.y + int(r.h * y)) for x, y in others)])
+        if point:
+            spot.point = point
+        elif other and other.active and other.name != c.name:
+            raise Refused(f'"{spot.label}" is behind the {other.role} "{other.name}", or scrolled out of view.')
+
+    # ---- running ----------------------------------------------------------------------------------------------------
+    def run(self, argv: list[str], client_id: str = "", gone: Callable[[], bool] = lambda: False) -> Reply:
+        client = self.clients.setdefault(client_id, Client())
+        locked = False
+        try:
+            args = PARSER.parse_args(argv)
+            if args.command not in AT_ONCE:
+                locked = self._turn.acquire(timeout=PERSON_LIMIT_S + 30)
+                if not locked:
+                    raise Refused("Another command is still running.")
+                self._who, self._gone, self._shared = client_id, gone, False
+                self.hands.pace = PACES[self.settings["pace"]]
+            reply = self.one(client, args)
+            if self._shared and locked:
+                reply.text += "\n(The person used the mouse or keyboard meanwhile, so the screen may have changed.)"
+            return reply
+        except (Refused, BadKey, Unreadable, OSError) as exc:
+            return Reply(str(exc), ok=False)
+        finally:
+            if locked:
+                self._gone = lambda: False
+                self.stage.doing("")
+                self._turn.release()
+
+    def one(self, client: Client, args: argparse.Namespace, last: bool = True) -> Reply:
+        if args.command not in AT_ONCE:
+            self.heed()
+        if args.command in DRAWING:
+            return self.drawing(client, args)
+        did = getattr(self, f"do_{args.command}")(client, args)
+        if isinstance(did, Reply):
+            return did
+        return self.aftermath(client, did) if last else self.pause(did)
+
+    def pause(self, did: str) -> Reply:
+        capture.settle(self.front().rect, 0.8)
+        return Reply(did)
+
+    def aftermath(self, client: Client, did: str) -> Reply:
+        capture.settle(self.front().rect)
+        w = self.front()  # not always the same one: a click can open or close a window
+        if self.is_private(w):
+            return Reply(f"{did}\nA private window is in front now.")
+        return Reply(f"{did}\n{self.report(client, w, self.listing(client, w))}")
+
+    def acting(self, doing: str) -> None:
+        if self.settings["mode"] == "show":
+            raise Refused("The person set Wingsuit to only show things. Use point, circle or write to show them what "
+                          "to do instead.")
+        self.stage.doing(doing)
+
+    # ---- see --------------------------------------------------------------------------------------------------------
+    def do_look(self, client: Client, a: Any) -> Reply:
+        w = self.front()
+        found = self.listing(client, w)
+        text = self.report(client, w, found, full=True, limit=3000 if a.all else LINES)
+        if not (a.picture or a.marks or a.screen or a.zoom):
+            return Reply(text)
+        hwnd, area = w.hwnd, w.rect
+        for popup in self.scope(w)[:-1]:
+            area = around(area, win32.frame(popup))
+        if a.screen:
+            hwnd = 0
+            area = next((m.rect for m in win32.monitors() if m.rect.holds(*w.rect.center)), win32.virtual_screen())
+        elif a.zoom:
+            numbers = re.findall(r"-?\d+(?:\.\d+)?", a.zoom)
+            if len(numbers) != 4 or client.picture is None:
+                raise Refused("--zoom takes X,Y,W,H in the latest picture, for example --zoom 100,40,300,200.")
+            x, y, width, height = map(float, numbers)
+            (left, top), (right, bottom) = (client.picture.to_screen(x, y),
+                                            client.picture.to_screen(x + width, y + height))
+            area, hwnd = Rect(left, top, max(8, right - left), max(8, bottom - top)), client.picture.hwnd
+        hide = [o.rect for o in win32.windows() if not o.minimized and self.is_private(o)]
+        marks = [(c.n, c.rect) for c in found if c.active] if a.marks else ()
+        client.picture = capture.take(area, hwnd, marks=marks, hide=hide)
+        return Reply(text, client.picture)
+
+    def do_read(self, client: Client, a: Any) -> Reply:
+        w = self.front()
+        if a.target:
+            c = self.spot(client, " ".join(a.target)).control
+            choices = [c] if c else []
+        else:
+            found = self.listing(client, w)
+            pages = [c for c in found if c.role in ("document", "field") and not c.password]
+            choices = sorted(pages, key=lambda c: (c.role != "document", not c.focused, -c.rect.w * c.rect.h))[:3]
+        for c in choices:
+            text = self.reader.text(c, a.max + 1) or c.value
+            if text.strip():
+                more = f"\n… cut at {a.max} characters; --max N reads more." if len(text) > a.max else ""
+                return Reply(text[:a.max] + more)
+        if a.target:
+            return Reply("There is no text in it.")
+        text = "\n".join(c.name for c in self.listing(client, w) if c.name)
+        return Reply(text[:a.max] or "No text was found. Try `look --picture`.")
+
+    def do_find(self, client: Client, a: Any) -> Reply:
+        text, w = " ".join(a.text), self.front()
+        want = bare(text)
+        found = [c for c in self.listing(client, w, everything=True) if want in bare(f"{c.name} {c.value}")]
+        if not found:
+            raise Refused(f'Nothing with "{text}" in "{shorten(w.title)}", in view or not.')
+        return Reply("\n".join(c.line() for c in found[:40])
+                     + (f"\n… {len(found) - 40} more" if len(found) > 40 else ""))
+
+    def do_windows(self, client: Client, a: Any) -> Reply:
+        front = self.front().hwnd
+        return Reply("\n".join(f'"{shorten(w.title)}" ({w.exe})' + (" [active]" if w.hwnd == front else "")
+                               + (" [minimized]" if w.minimized else "") + (" [private]" if self.is_private(w) else "")
+                               for w in win32.windows()))
+
+    def do_status(self, client: Client, a: Any) -> Reply:
+        mode = {"ask": "asks the person before sending, paying or deleting", "show": "only shows, does not act",
+                "free": "acts without asking"}[self.settings["mode"]]
+        stopped = " The person pressed stop: nothing runs until they allow it again." if self.halt.is_set() else ""
+        return Reply(f'Wingsuit {mode}. Active window: "{self.front().title}".{stopped}')
+
+    # ---- do ---------------------------------------------------------------------------------------------------------
+    def check_label(self, client: Client, spot: Spot, why: str) -> None:
+        c = spot.control or self.reader.at(*spot.point)
+        w = win32.window(win32.root(spot.hwnd)) if spot.hwnd else win32.window(win32.under(*spot.point))
+        around_it = [o.name for o in client.controls.values() if c and o.hwnd == spot.hwnd and o.role == "text"]
+        name = c.name if c else ""
+        if why or (c and c.role != "field" and safety.risky_label(name, around_it if len(around_it) < 25 else ())):
+            self.ask(why or f'Click "{name}"?', f"in {shorten(w.title or w.exe, 60)}" if w else "")
+
+    def do_click(self, client: Client, a: Any) -> str:
+        target, checked = " ".join(a.target), False
+        hold = parse_chord(a.hold) if a.hold else []
+        self.acting(f"Clicking {target}")
+        spot = Spot((0, 0), target)
+
+        def step() -> None:
+            nonlocal checked, spot
+            spot = self.spot(client, target)
+            self.acting(f"Clicking {spot.label}")
+            if spot.control and not spot.control.enabled:
+                raise Refused(f'"{spot.label}" is disabled, so clicking it does nothing.')
+            if not checked:
+                self.check_label(client, spot, a.confirm)
+                checked = True
+            self.reach(spot)
+            plain_click = not (a.right or a.middle or a.double or hold)
+            if a.quiet and plain_click and spot.control and self.reader.press(spot.control):
+                return
+            self.unhurried(spot)
+            self.hands.click(*spot.point, "right" if a.right else "middle" if a.middle else "left",
+                             2 if a.double else 1, hold)
+            self._clicked = (time.monotonic(), spot.point, spot.hwnd)
+
+        self.drive(step)
+        return f'Clicked "{spot.label}".'
+
+    def unhurried(self, spot: Spot) -> None:
+        """Apps expect a hand. A second click in the same place would be a double click, and Qt's drop-down lists
+        ignore a click that comes this soon after the one that opened them."""
+        at, (x, y), hwnd = self._clicked
+        if hwnd != spot.hwnd or (abs(x - spot.point[0]) < 5 and abs(y - spot.point[1]) < 5):
+            time.sleep(max(0.0, at + DOUBLE_CLICK_S - time.monotonic()))
+
+    def do_hover(self, client: Client, a: Any) -> str:
+        target = " ".join(a.target)
+        self.acting(f"Pointing at {target}")
+
+        def step() -> str:
+            spot = self.spot(client, target)
+            self.reach(spot)
+            self.hands.move(*spot.point)
+            return spot.label
+
+        return f'The mouse is over "{self.drive(step)}".'
+
+    def do_type(self, client: Client, a: Any) -> str:
+        text = " ".join(a.text)
+        if a.into:
+            self.do_click(client, argparse.Namespace(target=[a.into], double=False, right=False, middle=False,
+                                                     hold="", quiet=False, confirm=""))
+            time.sleep(0.1)
+        self.acting(f'Typing "{shorten(text, 40)}"')
+        done, first = 0, None
+
+        def step() -> Window:
+            nonlocal done, first
+            w = self.hold_front()
+            self.refuse_private(w)
+            where = self.reader.focused()
+            if where and where.password:
+                raise Refused("That is a password field. The person types passwords themselves.")
+            if done and first and where and where.key != first.key:
+                raise Refused(f"Typed {done} of {len(text)} characters; then the person moved to another field.")
+            first = first or where
+            if a.replace and not done:
+                self.hands.press("ctrl+a")
+            # In a chat Enter sends, so a line break inside the text must not be a plain Enter.
+            newline = (SHIFT, ENTER) if safety.is_chat(w.exe, w.title) else (ENTER,)
+            before = done
+            try:
+                self.hands.write(text[before:], lambda: win32.same_app(win32.foreground(), w.hwnd), newline)
+            finally:
+                done = before + self.hands.written
+            if done < len(text):
+                raise Refused(f"Typed {done} of {len(text)} characters; then another window came to the front.")
+            return w
+
+        try:
+            w = self.drive(step)
+        except News:
+            raise News(f"Typed {done} of {len(text)} characters. " if done else "") from None
+        field_name = (first.name or first.role) if first else "the active window"
+        if a.enter:
+            self.press_keys(w, ["enter"], 1, a.confirm, written=text)
+        return f'Typed {len(text)} characters into "{field_name}"' + (" and pressed Enter." if a.enter else ".")
+
+    def press_keys(self, w: Window, chords: list[str], times: int, why: str, written: str = "") -> None:
+        parsed = [parse_chord(c) for c in chords]
+        where = self.reader.focused()
+        name = f"{where.name} {where.ident}" if where else ""
+        app = shorten(w.title or w.exe, 60)
+        if why:
+            self.ask(why, f"in {app}")
+        elif any(safety.keys_send(k, w.exe, w.title, name) for k in parsed):
+            self.ask(f"Send this in {app}?", shorten(written or (where.value if where else ""), 400))
+        elif any(safety.keys_delete(k, w.exe) for k in parsed):
+            self.ask("Delete what is selected?", f"in {app}")
+
+        left = [c for _ in range(max(1, min(times, 100))) for c in chords]
+
+        def step() -> None:
+            self.hold_front()
+            while left:
+                self.hands.press(left[0])
+                left.pop(0)
+
+        self.drive(step)
+
+    def do_key(self, client: Client, a: Any) -> str:
+        for chord in a.keys:
+            parse_chord(chord)
+        self.acting(f"Pressing {' '.join(a.keys)}")
+        w = self.front()
+        self.refuse_private(w)
+        self.press_keys(w, a.keys, a.times, a.confirm)
+        return f"Pressed {' '.join(a.keys)}" + (f" {a.times} times." if a.times > 1 else ".")
+
+    def do_scroll(self, client: Client, a: Any) -> str:
+        self.acting(f"Scrolling {a.direction}")
+
+        def step() -> None:
+            w = self.hold_front() if not a.at else None
+            if a.at:
+                spot = self.spot(client, a.at)
+                self.reach(spot)
+                point = spot.point
+            else:
+                x, y = win32.cursor()
+                inside = w.rect.holds(x, y) and win32.same_app(win32.under(x, y), w.hwnd)
+                point = (x, y) if inside else w.rect.center
+            if point != win32.cursor():
+                self.hands.move(*point)
+            amount = max(1, min(abs(a.amount), 100))
+            self.hands.scroll(amount if a.direction in ("up", "right") else -amount,
+                              sideways=a.direction in ("left", "right"))
+
+        self.drive(step)
+        return f"Scrolled {a.direction}."
+
+    def do_drag(self, client: Client, a: Any) -> str:
+        self.acting(f"Dragging {a.start}")
+        if a.confirm:
+            self.ask(a.confirm)
+
+        def step() -> None:
+            start, end = self.spot(client, a.start), self.spot(client, a.end)
+            self.reach(start)
+            self.hands.drag(start.point, end.point)
+
+        self.drive(step)
+        return f"Dragged {a.start} to {a.end}."
+
+    def do_open(self, client: Client, a: Any) -> str:
+        name = " ".join(a.name).strip().strip('"')
+        self.acting(f"Opening {shorten(name, 40)}")
+        before = {w.hwnd for w in win32.windows()}
+        if re.match(r"(https?://|ms-settings:|www\.)", name, re.IGNORECASE):
+            os.startfile(f"https://{name}" if name.lower().startswith("www.") else name)
+        elif Path(name).is_absolute() and Path(name).exists():
+            os.startfile(name)
+        else:
+            app = self.apps.find(name)
+            open_now = self.window_named(app.name if app else name) or self.window_named(name)
+            if open_now and not a.new:
+                return self.bring(open_now, "was already open; it is in front now.")
+            if app is None:
+                raise Refused(f'No program called "{name}" in the Start menu. Give its path, or a web address that '
+                              "starts with https://.")
+            self.apps.start(app)
+            name = app.name
+        started, end = self.last_front, time.monotonic() + 12
+        while time.monotonic() < end:
+            self.alive()
+            time.sleep(0.15)
+            self.note_front()
+            if self.last_front not in before or (self.last_front != started and time.monotonic() > end - 9):
+                time.sleep(0.3)
+                return f"Opened {name}."
+        return f"Started {name}, but no new window has come to the front yet. `wait` and `look` again."
+
+    def bring(self, w: Window, what: str) -> str:
+        def step() -> None:
+            self.gate()
+            if not win32.activate(w.hwnd):
+                raise Refused(f'"{w.title}" could not be brought to the front.')
+
+        self.drive(step)
+        return f'"{shorten(w.title)}" {what}'
+
+    def do_focus(self, client: Client, a: Any) -> str:
+        name = " ".join(a.name)
+        w = self.window_named(name)
+        if w is None:
+            raise Refused(f'No open window is called "{name}". `windows` lists them, `open` starts a program.')
+        self.acting(f"Switching to {shorten(w.title, 40)}")
+        return self.bring(w, "is in front now.")
+
+    def do_wait(self, client: Client, a: Any) -> str:
+        text, limit = a.until or a.gone, 20.0 if a.seconds is None and (a.until or a.gone) else (a.seconds or 1.0)
+        self.stage.doing(f"Waiting for {shorten(text, 40)}" if text else "Waiting")
+        end = time.monotonic() + min(limit, 110)
+        while time.monotonic() < end:
+            self.heed()
+            if text:
+                want = bare(text)
+                there = any(want in bare(f"{c.name} {c.value}") for c in self.listing(client, self.front()))
+                if there == bool(a.until):
+                    return f'"{text}" is {"there" if there else "gone"}.'
+            time.sleep(0.25)
+        if text:
+            raise Refused(f'"{text}" is {"still not" if a.until else "still"} there after {limit:g} seconds.')
+        return f"Waited {limit:g} seconds."
+
+    def do_do(self, client: Client, a: Any) -> Reply:
+        lines = [line.strip() for text in a.lines for line in text.splitlines() if line.strip()]
+        done: list[str] = []
+        picture = None
+        for i, line in enumerate(lines):
+            try:
+                args = PARSER.parse_args(split(line))
+                if args.command == "do":
+                    raise Refused("`do` cannot contain another `do`.")
+                reply = self.one(client, args, last=i == len(lines) - 1)
+            except (Refused, BadKey, Unreadable, OSError) as exc:
+                left = f" The {len(lines) - i - 1} after it were not run." if i < len(lines) - 1 else ""
+                done.append(f"Step {i + 1} failed ({line}): {exc}{left}")
+                if not isinstance(exc, Stopped):
+                    w = self.front()
+                    if not self.is_private(w):
+                        done.append(self.report(client, w, self.listing(client, w)))
+                raise Refused("\n".join(done)) from None
+            picture = reply.picture or picture
+            done.append(reply.text)
+        return Reply("\n".join(done), picture)
+
+    # ---- show -------------------------------------------------------------------------------------------------------
+    def do_clear(self, client: Client, a: Any) -> Reply:
+        self.stage.clear()
+        return Reply("Cleared the drawings.")
+
+    def do_say(self, client: Client, a: Any) -> Reply:
+        self.stage.say(" ".join(a.text), a.aloud)
+        return Reply("Shown.")
+
+    def drawing(self, client: Client, a: Any) -> Reply:
+        text = " ".join(getattr(a, "text", None) or [])
+        style = {"text": text, "color": a.color, "back": a.back, "size": a.size, "seconds": a.seconds}
+        if a.command in ("point", "circle", "box", "spotlight"):
+            spot = self.spot(client, a.target)
+            x, y = spot.point
+            if spot.hwnd and self.cover(spot):
+                win32.activate(win32.root(spot.hwnd))
+            rect = spot.rect or Rect(x - 14, y - 14, 28, 28)
+            self.stage.make_way(rect)
+            self.stage.show(Mark(a.command, knob(spot.control, rect) if a.command == "point" else rect,
+                                 control=spot.control, **self.anchor(spot.hwnd), **style))
+            if not a.wait:
+                return Reply(f'Drawn at "{spot.label}".')
+            if self.clicked(spot, rect, min(a.wait, 110)):
+                self.stage.clear()
+                return self.aftermath(client, f'The person clicked "{spot.label}".')
+            return Reply(f'The person has not clicked "{spot.label}" in {min(a.wait, 110):g} seconds. The drawing is '
+                         "still there.")
+        if a.command == "arrow":
+            start, end = self.spot(client, a.start), self.spot(client, a.end)
+            self.stage.show(Mark("arrow", points=(start.point, end.point), **self.anchor(end.hwnd), **style))
+        elif a.command == "write":
+            spot = self.spot(client, a.at)
+            self.stage.show(Mark("text", points=(spot.point,), **self.anchor(spot.hwnd), **style))
+        else:
+            spots = [self.spot(client, p) for p in a.points]
+            if len(spots) < 2:
+                raise Refused("`draw` needs at least two X,Y points.")
+            self.stage.show(Mark("draw", points=tuple(s.point for s in spots), **self.anchor(spots[0].hwnd), **style))
+        return Reply("Drawn.")
+
+    def anchor(self, hwnd: int) -> dict[str, Any]:
+        top = win32.root(hwnd) if hwnd else self.front().hwnd
+        return {"hwnd": top, "frame": win32.frame(top)}
+
+    def where(self, mark: Mark) -> Rect | None:
+        """Where the thing a mark belongs to is now, or None when it is gone or out of sight."""
+        w = win32.window(mark.hwnd)
+        if w is None or w.minimized or win32.cloaked(mark.hwnd):
+            return None
+        if mark.control is None:
+            return w.rect
+        now = self.reader.refresh(mark.control)
+        seen = now.rect.meet(w.rect) if now and not now.offscreen else None
+        return knob(now, seen) if seen and mark.kind == "point" else seen
+
+    def clicked(self, spot: Spot, rect: Rect, seconds: float) -> bool:
+        start = time.monotonic()
+        looked = start
+        while time.monotonic() - start < seconds:
+            self.heed()
+            at, x, y = self.watcher.last_click
+            if at > start and rect.grow(8).holds(x, y):
+                return True
+            if spot.control and time.monotonic() - looked > 0.4:
+                looked = time.monotonic()
+                now = self.reader.refresh(spot.control)
+                rect = now.rect if now and now.rect.w else rect
+            time.sleep(0.04)
+        return False
+
+
+def knob(c: Control | None, r: Rect) -> Rect:
+    """The part of *r* that is sure to react: a checkbox is often as wide as its column, while only the box at its left
+    and its label do."""
+    return Rect(r.x, r.y, min(r.w, r.h + 4), r.h) if c and c.role in ("checkbox", "radio") else r
+
+
+def around(a: Rect, b: Rect) -> Rect:
+    x, y = min(a.x, b.x), min(a.y, b.y)
+    return Rect(x, y, max(a.right, b.right) - x, max(a.bottom, b.bottom) - y)
+
+

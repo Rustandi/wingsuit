@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Wingsuit test page</title>
+<style>
+  body { font: 16px system-ui; margin: 24px; }
+  label { display: block; margin: 10px 0; }
+  #notes { border: 1px solid #888; min-height: 60px; white-space: pre-wrap; }
+  #gap { height: 2400px; }
+</style>
+<h1>Order form</h1>
+<p>Delivery takes three days. <a href="#end">Terms</a></p>
+<label>Name <input id="name"></label>
+<label>Password <input type="password" value="hunter2"></label>
+<label>Size <select id="size"><option>Small<option>Medium<option>Large</select></label>
+<label><input type="checkbox" id="gift"> Gift wrap</label>
+<div id="notes" contenteditable="plaintext-only" role="textbox" aria-multiline="true" aria-label="Notes"></div>
+<p><button id="save">Save</button></p>
+<div id="gap"></div>
+<button id="order">Place order</button>
+<script>
+  let last = Promise.resolve();
+  const say = (event, more) => { last = last.then(() => fetch("/", { method: "POST", body: JSON.stringify({ event, ...more }) })); };
+  const on = (id, type, about) => document.getElementById(id).addEventListener(type, e => say(id, about(e.target)));
+  on("name", "input", t => ({ text: t.value }));
+  on("size", "change", t => ({ text: t.value }));
+  on("gift", "change", t => ({ on: t.checked }));
+  on("notes", "input", t => ({ text: t.innerText.replace(/\n$/, "") }));
+  on("save", "click", () => ({}));
+  on("order", "click", () => ({}));
+  say("ready");
+</script>
+</html>

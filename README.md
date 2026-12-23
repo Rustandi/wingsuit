@@ -1,0 +1,101 @@
+# Wingsuit
+
+Say or type what you want, and [Freehand](https://github.com/microsoft/FreeHand) points at it, clicks it or types
+it in your own Windows apps while you watch. It is the idea of OpenAI's Skydive, with the model and the sign-in that
+your Freehand already uses.
+
+![A form with Wingsuit's bar over it: typing, pointing at a checkbox, and asking before it presses Send](docs/demo.png)
+
+## Start
+
+You need Windows 10 or 11, [uv](https://docs.astral.sh/uv/), and Freehand, signed in.
+
+```powershell
+uv tool install "wingsuit[voice] @ git+https://github.com/Rustandi/wingsuit"   # about 510 MB; without [voice] 280 MB
+wingsuit setup   # lets every Freehand conversation use it, and adds it to the Start menu
+wingsuit         # opens the bar
+```
+
+To update, run `wingsuit quit`, `uv tool upgrade wingsuit` and `wingsuit setup`. To remove it, run
+`wingsuit setup --remove` and `uv tool uninstall wingsuit`.
+
+## Use
+
+| | |
+|---|---|
+| Tap **Ctrl+Alt+Space** | opens or hides the bar. When another program has that shortcut, Wingsuit takes Ctrl+Alt+W. The bar says which. |
+| Hold it and talk | it listens. Let go to send. |
+| "Where do I …?" | it points, and waits for your click |
+| "Do …" | it does it for you |
+| Write or talk while it works | it finishes the action it is at, then follows the new message |
+| Use the mouse or keyboard | it waits, and goes on when you pause |
+| **Esc** twice, or **Stop** | nothing more happens until you write again |
+
+The bar also says how much it may do. **Ask first** asks before it sends, pays or deletes. **Only show me** never clicks.
+**Don't ask** is for when you trust it. Model, effort, mouse speed, voice and your own instructions are in Settings.
+
+After `wingsuit setup` you can also ask in any Freehand conversation, in the terminal or its window: "open Paint and draw
+a house". The bar then appears, so that you see what happens and can stop it.
+
+## Compared with Skydive and Freefall
+
+As of 23 December 2026, from OpenAI's documentation and the source code of
+[Freefall](https://github.com/walidboulanouar/freefall) 0.3.0.
+
+| | Skydive | Freefall on Windows | Wingsuit |
+|---|---|---|---|
+| Clicks and types in your apps | yes | not its app, which only shows the plan; its command line does | yes |
+| Points and draws on the screen | yes | not yet | yes |
+| Voice | yes | not its app; its command line does | yes, written down on your PC |
+| Starts while you still talk, and sees the screen as live video | **yes** | no | no. It starts when you let go of the shortcut, and looks when you write and after each action |
+| New instructions while it works | yes | no | yes |
+| Esc twice stops it, and it asks before it sends, pays or deletes | yes | yes | yes |
+| Model | OpenAI's | any | any that Freehand has |
+| Needs | ChatGPT Pro or Business Premium | an API key, Codex, or a model on your PC | Freehand |
+| Works from Freehand | no | it can only plan | **yes** |
+| Mac | yes | **yes: its Mac app does nearly all of this, live mode included** | no |
+
+## What leaves your PC
+
+- With each message: the names and values of the controls in the active window, and a picture of that window. They go to
+  the provider of your model, and stay in Freehand's session like everything else it does. Settings can turn the picture
+  off.
+- Your voice does not. A speech model writes it down on your PC; it is downloaded once, about 480 MB.
+- Password fields are never read or filled in. Windows of password managers are blacked out in pictures, and Wingsuit
+  does not use them. Settings has the list.
+
+## Limits
+
+- It is slower than Skydive. Each step takes the model about 1 to 4 seconds, and the first one after you stopped it or
+  wrote something in between takes 7 to 10.
+- Its conversations are not in Freehand's sidebar. The ↗ button in the bar opens the current one in Freehand's window.
+- A new conversation begins with one short call to your model before you have said anything, so that your first message is
+  answered sooner.
+- Asking first goes by the names of buttons and keys. It is a seat belt, not a lock: a button with an unusual name gets
+  through.
+- Windows does not let it control programs that run as administrator.
+- In a program that does not tell Windows about its controls, such as a game, it can only go by the picture.
+- It has been tried on one PC, with Windows 11 and one screen at 100 %.
+
+## How it works
+
+`wingsuit.app` is the bar, the drawings, and the hands on the mouse and keyboard. The model runs the command
+`wingsuit look`, `wingsuit click "Save"` and so on with Freehand's own bash; the command passes it to the app through a
+named pipe, with a key from your own user folder. So nothing in Freehand had to change, and any conversation can use it.
+What the model reads about it is in [guide.md](src/wingsuit/guide.md).
+
+## Work on it
+
+```bash
+git clone https://github.com/Rustandi/wingsuit && cd wingsuit
+uv sync --all-extras
+uv run ruff check src tests
+uv run pytest -q                             # on a make-believe desktop
+WINGSUIT_LIVE=1 uv run pytest -q tests/test_live.py  # takes the real mouse and keyboard once you leave them alone
+```
+
+To use your changes in the installed command, run `wingsuit quit` and then `uv tool install --reinstall ".[voice]"`.
+
+## License
+
+[Apache 2.0](LICENSE)

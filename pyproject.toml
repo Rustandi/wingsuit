@@ -1,0 +1,38 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "wingsuit"
+version = "0.1.0"
+description = "Talk or type, and Freehand points at, clicks and types in your Windows apps while you watch."
+requires-python = ">=3.11,<3.14"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+classifiers = ["Operating System :: Microsoft :: Windows"]
+dependencies = [
+  "comtypes>=1.4.8",
+  "numpy>=2",
+  "pillow>=11",
+  "PySide6-Essentials>=6.8",
+]
+
+[project.optional-dependencies]
+voice = ["faster-whisper>=1.1", "sounddevice>=0.5"]
+dev = ["pytest>=8", "ruff>=0.8"]
+
+[project.urls]
+Repository = "https://github.com/Rustandi/wingsuit"
+
+[project.scripts]
+wingsuit = "wingsuit.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/wingsuit"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["tests"]
+
+[tool.ruff]
+line-length = 120

@@ -1,0 +1,57 @@
+"""Which actions the person is asked about first.
+
+This reads labels, so it is a seat belt and not a lock: a button with an unusual name gets through. The model is told
+to ask with --confirm for anything else that cannot be undone, and the person can always press Esc twice.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Iterable, Sequence
+
+from wingsuit.inputs import CTRL, ENTER, SHIFT
+
+_STARTS = re.compile(
+    r"(?:send|submit|post|publish|tweet|pay|buy|purchase|place (?:your )?order|order now|check ?out|book now|donate|"
+    r"transfer|subscribe|unsubscribe|cancel (?:subscription|plan|order)|delete|remove|erase|discard|don.t save|"
+    r"uninstall|install|overwrite|empty (?:the )?(?:trash|recycle bin|bin|folder)|format (?:disk|drive|this)|"
+    r"factory reset|reset (?:this pc|password|all|everything)|sign out|log ?out|deactivate|shut ?down|restart|"
+    r"run anyway|allow|grant|authori[sz]e|confirm|merge|deploy|"
+    r"enviar|eliminar|borrar|excluir|apagar|pagar|comprar|publicar|envoyer|supprimer|payer|acheter|publier|"
+    r"senden|löschen|bezahlen|kaufen|veröffentlichen|kirim|hapus|bayar|beli|terbitkan|invia|elimina|paga|acquista|"
+    r"verzenden|verwijderen|betalen|kopen|отправить|удалить|купить|оплатить|إرسال|حذف|شراء|دفع)\b", re.IGNORECASE)
+_ANYWHERE = re.compile(r"\bpermanently\b|\bforever\b|送信|削除|購入|支払|发送|删除|支付|购买|發送|刪除|보내기|전송|삭제|구매|결제",
+                       re.IGNORECASE)
+_GENERIC = re.compile(r"(?:yes|ok|okay|continue|proceed|next|i agree|sure|ya|oui|sí|ja|sim)\b", re.IGNORECASE)
+_CONSEQUENCE = re.compile(r"delet|remov|eras|permanent|be undone|overwrit|replac|\bpay|purchas|will lose|discard|"
+                          r"uninstall|hapus|elimin|supprim|lösch|borrar|excluir", re.IGNORECASE)
+_CHAT_APPS = re.compile(r"whatsapp|telegram|signal|discord|slack|teams|messenger|skype|wechat|weixin|viber|\bline\b|"
+                        r"google chat|instagram|messages", re.IGNORECASE)
+_MAIL_AND_SOCIAL = re.compile(r"gmail|outlook|thunderbird|\bmail\b|linkedin|facebook|\bx\b|twitter|reddit|github", re.IGNORECASE)
+_SEARCH = re.compile(r"search|find|jump|filter|cari|buscar|suche|recherch|zoek|address", re.IGNORECASE)
+DELETE = 0x2E
+
+
+def risky_label(name: str, around: Iterable[str] = ()) -> bool:
+    """*around*: the other text of a small dialog, for a button that only says Yes or OK."""
+    name = name.strip()
+    if _STARTS.match(name) or (len(name) < 60 and _ANYWHERE.search(name)):
+        return True
+    return bool(_GENERIC.match(name) and any(_CONSEQUENCE.search(text) for text in around))
+
+
+def is_chat(exe: str, title: str) -> bool:
+    return bool(_CHAT_APPS.search(exe) or _CHAT_APPS.search(title))
+
+
+def keys_send(keys: Sequence[int], exe: str, title: str, field: str) -> bool:
+    """Whether this key press sends what was written: Enter in a chat, Ctrl+Enter in a chat, a mail or a post."""
+    if _SEARCH.search(field):
+        return False
+    if list(keys) == [ENTER]:
+        return is_chat(exe, title)
+    return list(keys) == [CTRL, ENTER] and (is_chat(exe, title) or bool(_MAIL_AND_SOCIAL.search(f"{exe} {title}")))
+
+
+def keys_delete(keys: Sequence[int], exe: str) -> bool:
+    return exe.lower() == "explorer.exe" and list(keys) in ([DELETE], [SHIFT, DELETE])
