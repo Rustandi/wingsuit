@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import difflib
+import itertools
 import os
 import re
 import shlex
@@ -19,6 +20,7 @@ from wingsuit.apps import Apps, plain
 from wingsuit.capture import Picture
 from wingsuit.config import PACES
 from wingsuit.inputs import ENTER, SHIFT, BadKey, Hands, modifiers_down, parse_chord
+from wingsuit.observe import Display, Observation, Outside, Place, Scene, Stale
 from wingsuit.uia import Control, Reader, Unreadable, shorten
 from wingsuit.win32 import Rect, Window
 
@@ -28,6 +30,8 @@ DOUBLE_CLICK_S = win32.user32.GetDoubleClickTime() / 1000
 LINES = 150
 POINT = re.compile(r"(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)")
 STOPPED = "The person pressed stop. Do nothing more on the screen until they ask you to."
+NO_PICTURE = "X,Y targets are pixels in the latest picture, and there is none yet: run `look --picture`."
+ZOOM = re.compile(r"\s*,\s*".join([r"(-?\d+(?:\.\d+)?)"] * 4))
 POPUPS = {"#32768", "Xaml_WindowedPopupClass", "ComboLBox"}
 
 
@@ -103,7 +107,8 @@ class Client:
     controls: dict[int, Control] = field(default_factory=dict)
     lines: dict[int, str] = field(default_factory=dict)
     hwnd: int = 0
-    picture: Picture | None = None
+    seen: Observation | None = None  # what X,Y targets refer to: the latest picture, without the picture itself
+    unseen: str = NO_PICTURE  # why there is none
     count: int = 0
 
     def number(self, found: list[Control]) -> None:
@@ -228,6 +233,7 @@ class Engine:
         self._gone: Callable[[], bool] = lambda: False
         self._shared = False  # the person used the mouse or keyboard during this command
         self._awake: set[int] = set()
+        self._observed = itertools.count(1)
         self._clicked = (0.0, (0, 0), 0)  # when, where and in which window it clicked last
 
     # ---- the person comes first --------------------------------------------------------------------------------------
@@ -406,16 +412,42 @@ class Engine:
                                       "`look --all` lists them.")]
         return "\n".join([head, *shown])
 
+    def scene(self, hwnd: int) -> Scene:
+        """Where that window and its open menus are now, or for 0 all windows."""
+        if hwnd:
+            w = win32.window(hwnd)
+            found = [win32.window(h) for h in self.scope(w)] if w and not w.minimized else []
+        else:
+            found = [w for w in win32.windows() if not w.minimized]
+        return Scene(tuple(Place(w.hwnd, w.pid, w.rect) for w in found if w),
+                     tuple(Display(m.name, m.rect, m.scale) for m in win32.monitors()))
+
+    def seen(self, client: Client) -> Observation:
+        if client.seen is None:
+            raise Refused(client.unseen)
+        return client.seen
+
+    def forget(self, client: Client, why: str) -> Refused:
+        client.seen, client.unseen = None, f"{why} Run `look --picture` for a new one."
+        return Refused(client.unseen)
+
+    def scrolled(self, hwnd: int) -> None:
+        """What a picture shows of that window is somewhere else now, whichever conversation it was made for."""
+        for client in list(self.clients.values()):
+            if client.seen and client.seen.scene.of(hwnd):
+                self.forget(client, "The window was scrolled after the picture was taken.")
+
     def spot(self, client: Client, target: str) -> Spot:
         target = target.strip()
         if m := POINT.fullmatch(target):
-            if client.picture is None:
-                raise Refused("X,Y targets are pixels in the latest picture, and there is none yet: "
-                              "run `look --picture`.")
-            x, y = client.picture.to_screen(float(m[1]), float(m[2]))
-            if not win32.virtual_screen().holds(x, y):
-                raise Refused(f"{target} is outside the picture ({client.picture.size[0]}x{client.picture.size[1]}).")
-            return Spot((x, y), target, hwnd=client.picture.hwnd)
+            seen = self.seen(client)
+            try:
+                point = seen.point(float(m[1]), float(m[2]), self._who, self.scene(seen.hwnd), time.monotonic())
+            except Outside as exc:
+                raise Refused(f"{target} {exc}") from None
+            except Stale as exc:
+                raise self.forget(client, str(exc)) from None
+            return Spot(point, target, hwnd=seen.hwnd)
         if target.isdigit():
             return self.at_control(client, self.numbered(client, int(target)))
         w = self.front()
@@ -452,6 +484,7 @@ class Engine:
 
     def at_control(self, client: Client, c: Control) -> Spot:
         if c.offscreen and self.reader.bring_into_view(c):
+            self.scrolled(win32.root(c.hwnd))
             w = win32.window(c.hwnd)
             capture.settle(w.rect if w else c.rect, 0.8)
             c = self.reader.refresh(c) or c
@@ -574,24 +607,39 @@ class Engine:
         text = self.report(client, w, found, full=True, limit=3000 if a.all else LINES)
         if not (a.picture or a.marks or a.screen or a.zoom):
             return Reply(text)
-        hwnd, area = w.hwnd, w.rect
-        for popup in self.scope(w)[:-1]:
-            area = around(area, win32.frame(popup))
+        hwnd = 0 if a.screen else self.seen(client).hwnd if a.zoom else w.hwnd
+        scene = self.scene(hwnd)
+        area = w.rect
         if a.screen:
-            hwnd = 0
             area = next((m.rect for m in win32.monitors() if m.rect.holds(*w.rect.center)), win32.virtual_screen())
         elif a.zoom:
-            numbers = re.findall(r"-?\d+(?:\.\d+)?", a.zoom)
-            if len(numbers) != 4 or client.picture is None:
+            m = ZOOM.fullmatch(a.zoom.strip())
+            if m is None:
                 raise Refused("--zoom takes X,Y,W,H in the latest picture, for example --zoom 100,40,300,200.")
-            x, y, width, height = map(float, numbers)
-            (left, top), (right, bottom) = (client.picture.to_screen(x, y),
-                                            client.picture.to_screen(x + width, y + height))
-            area, hwnd = Rect(left, top, max(8, right - left), max(8, bottom - top)), client.picture.hwnd
+            x, y, width, height = map(float, m.groups())
+            try:
+                area = self.seen(client).region(x, y, width, height, self._who, scene, time.monotonic())
+            except Outside as exc:
+                raise Refused(f"--zoom {a.zoom}: {exc}") from None
+            except Stale as exc:
+                raise self.forget(client, str(exc)) from None
+        else:
+            for place in scene.places:
+                area = around(area, place.rect) if place.hwnd != hwnd else area
         hide = [o.rect for o in win32.windows() if not o.minimized and self.is_private(o)]
         marks = [(c.n, c.rect) for c in found if c.active] if a.marks else ()
-        client.picture = capture.take(area, hwnd, marks=marks, hide=hide)
-        return Reply(text, client.picture)
+        picture = capture.take(area, marks=marks, hide=hide)
+        now, after = time.monotonic(), self.scene(hwnd)
+        for other in list(self.clients.values()):
+            if other.seen and other.seen.expired(now):
+                self.forget(other, "The picture is too old.")
+        main = scene.of(hwnd)
+        steady = set(scene.places) <= set(after.places) and scene.displays == after.displays
+        if steady and (not hwnd or a.zoom or (main and main.rect == w.rect)):
+            client.seen = Observation(next(self._observed), self._who, hwnd, picture.size, picture.rect, scene, now)
+        else:
+            self.forget(client, "Windows moved while the picture was taken, so X,Y targets in it cannot be used.")
+        return Reply(text, picture)
 
     def do_read(self, client: Client, a: Any) -> Reply:
         w = self.front()
@@ -657,6 +705,8 @@ class Engine:
             if not checked:
                 self.check_label(client, spot, a.confirm)
                 checked = True
+                if POINT.fullmatch(target.strip()):  # the answer may have taken a while
+                    spot = self.spot(client, target)
             self.reach(spot)
             plain_click = not (a.right or a.middle or a.double or hold)
             self.alive()  # a quiet press does not pass the gate of the hands
@@ -763,8 +813,10 @@ class Engine:
 
     def do_scroll(self, client: Client, a: Any) -> str:
         self.acting(f"Scrolling {a.direction}")
+        over = 0
 
         def step() -> None:
+            nonlocal over
             w = self.hold_front() if not a.at else None
             if a.at:
                 spot = self.spot(client, a.at)
@@ -777,10 +829,15 @@ class Engine:
             if point != win32.cursor():
                 self.hands.move(*point)
             amount = max(1, min(abs(a.amount), 100))
+            over = win32.under(*point)
             self.hands.scroll(amount if a.direction in ("up", "right") else -amount,
                               sideways=a.direction in ("left", "right"))
 
-        self.drive(step)
+        try:
+            self.drive(step)
+        finally:  # also when it was stopped halfway
+            if over:
+                self.scrolled(over)
         return f"Scrolled {a.direction}."
 
     def do_drag(self, client: Client, a: Any) -> str:
@@ -789,7 +846,9 @@ class Engine:
             self.ask(a.confirm)
 
         def step() -> None:
-            start, end = self.spot(client, a.start), self.spot(client, a.end)
+            self.spot(client, a.start)
+            end = self.spot(client, a.end)
+            start = self.spot(client, a.start)  # again: finding the end may have scrolled it
             self.reach(start)
             self.hands.drag(start.point, end.point)
 

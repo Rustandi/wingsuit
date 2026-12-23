@@ -229,11 +229,10 @@ class Rig:
 def desk(monkeypatch: pytest.MonkeyPatch) -> Desk:
     d = Desk()
 
-    def take(rect: Rect, hwnd: int = 0, max_side: int = 1568, marks: Any = (), hide: Any = ()) -> Picture:
+    def take(rect: Rect, max_side: int = 1568, marks: Any = (), hide: Any = ()) -> Picture:
         d.pictures.append({"rect": rect, "marks": list(marks), "hide": list(hide)})
         scale = min(1.0, max_side / max(rect.w, rect.h))
-        return Picture(b"jpeg", (round(rect.w * scale), round(rect.h * scale)), rect, hwnd,
-                       win32.frame(hwnd) if hwnd else None)
+        return Picture(b"jpeg", (round(rect.w * scale), round(rect.h * scale)), rect)
 
     def mine(untitled: bool = False) -> list[Window]:
         return [w for w in d.stack if w.pid != os.getpid() and (w.title or untitled)]
