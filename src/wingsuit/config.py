@@ -24,6 +24,7 @@ DEFAULTS: dict[str, Any] = {
     "instructions": "",
     "voice_model": "small",
     "microphone": "",
+    "places": {},  # where the person has put the bar, for each monitor
     "recordable": False,  # let the bar and the drawings show in screenshots and screen recordings
     "private": ["1Password", "Bitwarden", "KeePass", "LastPass", "Dashlane", "Proton Pass", "Windows Security"],
 }

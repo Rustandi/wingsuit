@@ -178,3 +178,23 @@ def test_a_server_that_does_not_start_is_an_error_and_not_a_wait(tmp_path, monke
     f._run = lambda *a, **k: subprocess.CompletedProcess(a, 1, "", "The port is taken")
     with pytest.raises(FreehandError, match="The port is taken"):
         f.send("hello")
+
+
+def test_a_lost_connection_is_told_once_each_time(tmp_path, monkeypatch):
+    seen, tries = [], []
+    f = Freehand(tmp_path, lambda who, event: seen.append(event["type"]))
+
+    def unreachable(*args, **more):
+        raise OSError
+
+    def connect():
+        tries.append(1)
+        if len(tries) == 6:
+            f.close()
+        if len(tries) != 3:  # the third time it is there again, for a moment
+            raise FreehandError("gone")
+
+    f._open, f.connect = unreachable, connect
+    monkeypatch.setattr("wingsuit.freehand.time.sleep", lambda s: None)
+    f._follow()
+    assert seen == ["offline", "offline"]

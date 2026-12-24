@@ -21,7 +21,7 @@ from wingsuit.capture import Picture
 from wingsuit.engine import Mark, Reply
 from wingsuit.freehand import FreehandError
 from wingsuit.handoff import Handoff
-from wingsuit.lease import IDLE_S, Caller, Leases
+from wingsuit.lease import IDLE_S, Caller, Leases, Process
 from wingsuit.win32 import Rect
 
 
@@ -104,6 +104,9 @@ class FakeEngine:
         return mark.rect
 
     def note_front(self): ...
+
+    def target(self):
+        return "New parcel"
 
     def running(self):
         return False
@@ -214,10 +217,11 @@ def test_the_answer_appears_and_the_bar_comes_to_rest(app):
     app.freehand.says({"type": "user"}, {"type": "model_call"}, {"type": "text", "delta": "Sav"},
                       {"type": "text", "delta": "ed."})
     until(lambda: app.bar.reply_box.toPlainText() == "Saved.")
-    assert app.bar.status.isVisible()
+    assert app.bar.state == "running"
     app.freehand.says({"type": "idle"})
     until(lambda: not app.busy)
-    assert not app.bar.status.isVisible()
+    assert app.bar.state == "done"
+    assert not app.bar.stop_button.isVisible()
 
 
 def test_a_message_while_it_works_steers_it(app):
@@ -304,7 +308,7 @@ def test_stop_ends_the_turn_and_what_it_still_says_is_not_shown(app):
     app.freehand.says({"type": "text", "delta": " on it"}, {"type": "idle"})
     rest()
     assert app.bar.reply_box.toPlainText() == "Working"
-    assert app.bar.status.isVisible()
+    assert app.bar.state == "stopped"
 
 
 def test_the_bar_goes_on_saying_that_it_stopped(app):
@@ -318,6 +322,8 @@ def test_the_bar_goes_on_saying_that_it_stopped(app):
     rest()
     assert app.bar.doing.text().startswith("Stopped")
     assert app.bar.stop_button.text() == "Allow again"
+    app.bar.open(focus=False)
+    until(app.bar.stop_button.isEnabled)
     app.bar.stop_button.click()
     assert not app.engine.halt.is_set()
     app.stage.doing("Typing")
@@ -826,12 +832,11 @@ def test_somebody_who_never_chose_is_told_once(qt, app, tmp_path):
         again.bar.hide()
 
 
-def test_a_long_model_name_is_shortened_and_told_in_full(app):
+def test_a_long_model_name_is_told_in_full(app):
     name = "openrouter/anthropic/claude-opus-5-6"
     app.bar.describe("ask", "controls", name, "medium", "ctrl+alt+space")
-    assert name not in app.bar.model_button.text()
-    assert app.bar.model_button.text().endswith("medium")
-    assert name in app.bar.model_button.toolTip()
+    assert name in app.bar.model_action.text()
+    assert app.bar.model_action.text().endswith("medium")
 
 
 def test_a_command_is_told_in_one_word_why_it_was_refused(app):
@@ -939,7 +944,7 @@ def test_a_correction_does_not_end_a_pause_and_a_new_task_does(app):
     until(lambda: not app.busy)
     assert app.engine.handoff.held  # the end of the task is not Resume
     assert app.bar.pause_button.text() == "Resume"
-    assert not app.bar.status.isHidden()
+    assert app.bar.state == "paused"
     assert app.bar.doing.text().startswith("Paused")
     app.freehand.idle.set()
     app.send("Something else")
@@ -965,7 +970,7 @@ def test_resume_after_the_task_has_ended_starts_nothing(app):
     rest()
     assert len(app.freehand.sent) == 1
     assert "Write what to do next" in app.bar.reply_box.toPlainText()
-    assert not app.bar.status.isVisible()
+    assert app.bar.state == "ready"
 
 
 @pytest.mark.parametrize("hold", ["pause", "take_over"])
@@ -1009,7 +1014,7 @@ def test_a_paused_bar_does_not_hide_itself(app):
     app.busy = False
     app.pause()
     app.leave()
-    assert app.bar.status.isVisible()
+    assert app.bar.state == "paused"
 
 
 def test_the_choice_to_go_on_by_itself_is_kept(app):
@@ -1033,3 +1038,120 @@ def test_taking_over_removes_the_drawings(app):
     until(lambda: app.overlay.drawn)
     app.take_over()
     assert not app.overlay.drawn
+
+
+# ---- what the bar tells ----------------------------------------------------------------------------------------------------
+def test_a_lost_connection_shows_and_goes(app):
+    working(app)
+    app.freehand.says({"type": "offline"})
+    until(lambda: app.bar.state == "problem")
+    assert app.bar.stop_button.isVisible()  # the task may still go on
+    app.freehand.says({"type": "hello", "state": {"busy": True}})
+    until(lambda: app.bar.state == "running")
+    app.freehand.says({"type": "offline"}, {"type": "hello", "state": {"busy": False}})
+    until(lambda: app.bar.state == "done")
+    app.freehand.says({"type": "offline"})  # late, or while nothing runs
+    rest()
+    assert app.bar.state == "done"
+
+
+@pytest.mark.parametrize("late", ["offline", "model_call", "text"])
+def test_late_events_do_not_change_a_stopped_bar(app, late):
+    working(app)
+    app.stop()
+    app.freehand.says({"type": late, "delta": "old"})
+    rest()
+    assert app.bar.state == "stopped"
+
+
+def test_a_turn_that_failed_does_not_look_finished(app):
+    working(app)
+    app.freehand.says({"type": "turn_end", "status": "error", "summary": "no credit"}, {"type": "idle"})
+    until(lambda: not app.busy)
+    assert app.bar.state == "problem"
+    assert "no credit" in app.bar.reply_box.toPlainText()
+    app.freehand.says({"type": "user"}, {"type": "idle"})  # the next one is written in Freehand's own window
+    until(lambda: app.bar.state == "done")
+    app.freehand.idle.set()
+    app.send("Again")
+    until(lambda: len(app.freehand.sent) == 2)
+    app.freehand.says({"type": "user"}, {"type": "idle"})
+    until(lambda: not app.busy)
+    assert app.bar.state == "done"
+
+
+def test_a_message_that_was_not_sent_is_a_problem(app):
+    app.freehand.error = "Not signed in."
+    app.send("Save this")
+    until(lambda: not app.busy)
+    assert app.bar.state == "problem"
+
+
+def test_a_pause_says_whether_the_model_still_works(app):
+    working(app)
+    app.pause()
+    assert app.bar.now.note.text() == "The model is still working"
+    app.freehand.says({"type": "idle"})
+    until(lambda: not app.busy)
+    assert app.bar.now.note.text() == "Its task has ended"
+
+
+def test_steps_are_of_one_conversation_and_one_task(app):
+    working(app)
+    for text in ("Clicked A", "Clicked B"):
+        app.stage.step(text, "s1")
+    until(lambda: app.step_count == 2)
+    assert "Clicked B" in app.bar.steps.text()
+    app.stage.step("Clicked C", "other")
+    until(lambda: "Clicked C" in app.bar.steps.text())
+    assert "Clicked A" not in app.bar.steps.text()
+    assert app.step_count == 1
+    for i in range(50):
+        app.stage.step(f"Clicked {i}", "other")
+    until(lambda: app.step_count == 51)
+    assert len(app.steps) == module.STEPS_KEPT
+    app.freehand.says({"type": "idle"})
+    until(lambda: not app.busy)
+    app.freehand.idle.set()
+    app.send("Next")
+    assert app.step_count == 0
+    assert not app.bar.steps_button.isVisible()
+
+
+def test_the_bar_says_when_it_is_about_another_conversation(app):
+    leases = app.engine.leases
+    leases.leave(leases.enter(Caller("other", "session", (Process(1, 1),))))
+    app.bar.open(focus=False)
+    app.stage.doing("Clicking Save")
+    until(lambda: app.bar.state == "running")
+    assert "Another conversation" in app.bar.now.note.text()
+    app.stage.doing("")
+    until(lambda: "next step" in app.bar.doing.text())
+    leases.end(leases.current(), "It ended.")
+    app.stage.doing("")
+    until(lambda: app.bar.state == "ready")
+
+
+def test_guiding_shows_and_not_during_a_pause(app):
+    working(app)
+    app.stage.guiding('Your turn: click "Save"')
+    until(lambda: app.bar.state == "guiding")
+    app.pause()
+    app.stage.guiding("late")
+    rest()
+    assert app.bar.state == "paused"
+
+
+def test_the_target_is_shown_while_the_bar_is_open(app):
+    app.open()
+    assert app.bar.doing.text() == "New parcel"
+
+
+def test_the_place_of_the_bar_is_kept(app):
+    app.bar.open(focus=False)
+    app.bar.keep_place()
+    assert app.bar.places
+    again = module.App()
+    assert again.bar.places == app.bar.places
+    again.tray.hide()
+    again.bar.hide()

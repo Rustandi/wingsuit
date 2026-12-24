@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import base64
-import contextlib
 import http.client
 import json
 import os
@@ -147,6 +146,7 @@ class Freehand:
     def _follow(self) -> None:
         """Every event of the conversation, until it is closed."""
         seen: int | None = None
+        away = False  # it was told that the service cannot be reached
         while not self.closed:
             try:
                 after = "" if seen is None else f"?after={seen}"
@@ -165,8 +165,13 @@ class Freehand:
                 pass
             if not self.closed:
                 time.sleep(1)  # the server went away, or was started again at another address
-                with contextlib.suppress(FreehandError):
+                try:
                     self.connect()
+                    away = False
+                except FreehandError:
+                    if not away:
+                        self.on_event(self, {"type": "offline"})
+                    away = True
 
     def _note(self, event: dict[str, Any]) -> None:
         busy = (event.get("state") or {}).get("busy")

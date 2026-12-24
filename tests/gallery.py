@@ -1,23 +1,30 @@
 """Every control in every state, with invented words. As a program it paints them into a picture, without a window:
 
-    uv run python tests/gallery.py controls.png
+    uv run python tests/gallery.py controls.png bars.png
 """
 
 from __future__ import annotations
 
+import os
 import sys
+from pathlib import Path
 
-from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QApplication, QHBoxLayout, QLabel, QVBoxLayout, QWidget
+from PySide6.QtCore import QPoint, QRect, Qt
+from PySide6.QtGui import QFontDatabase
+from PySide6.QtWidgets import QApplication, QHBoxLayout, QLabel, QTextBrowser, QVBoxLayout, QWidget
 
-from wingsuit import theme
+from wingsuit import theme, win32
+from wingsuit.bar import MARGIN, Bar, Question
 from wingsuit.config import MODES, SCOPES
 from wingsuit.controls import STATES, Button, Chip, IconButton, Status
+from wingsuit.win32 import Rect
 
 WORDS = {
+    "ready": "New parcel",
     "running": "Choosing Large in New parcel",
     "guiding": "Klicken Sie hier, um die Geschenkverpackung zur Paketanforderung hinzuzufügen, bevor Sie sie absenden",
     "listening": "Listening…",
+    "transcribing": "Writing down what you said…",
     "waiting": "Kirim permintaan paket ini? Periksa kembali nama penerima, ukuran, dan pembungkus kado sebelum mengirim",
     "paused": "Paused. Nothing is clicked or typed.",
     "stopped": "Stopped. Write what to do instead.",
@@ -78,10 +85,117 @@ def gallery(width: int = 480) -> QWidget:
     return page
 
 
-def main() -> None:
+# ---- the bar -----------------------------------------------------------------------------------------------------------------
+STEPS = ['Typed 8 characters into "Recipient"', 'Clicked "Size"', 'Clicked "Large"', "Pressed ctrl+s"]
+LONG = "Die Paketanforderung mit Geschenkverpackung und Expresszustellung wird jetzt vorbereitet"
+
+
+def _steps(b: Bar) -> None:
+    b.list_steps(STEPS, 12)
+    b._open_steps(True)
+
+
+BARS = {
+    "ready": lambda b: b.rest(),
+    "listening": lambda b: b.listen("listening"),
+    "transcribing": lambda b: b.listen("Writing down what you said…"),
+    "running": lambda b: b.working("Choosing Large"),
+    "running, with steps": lambda b: (b.working("Saving the draft"), _steps(b)),
+    "running, outside": lambda b: (b.list_steps(STEPS, 4), b.working(LONG, outside=True)),
+    "guiding": lambda b: b.guiding('Your turn: click "Gift wrap"'),
+    "waiting": lambda b: (b.working("Clicking Send"), b.ask(Question('Click "Send request"?', "in New parcel"))),
+    "paused": lambda b: b.held("You have control", "The model is still working"),
+    "stopped": lambda b: b.halted("Stopped", "Write what to do instead, or allow it again"),
+    "problem": lambda b: b.trouble("Freehand cannot be reached", "Trying again. Its task may still go on", active=True),
+    "done": lambda b: (b.list_steps(STEPS, 4), b.done(), b.reply("The size is **Large**, and the draft is saved.")),
+}
+
+
+def bar_in(name: str, wide: int = 1920, target: str = "New parcel") -> Bar:
+    b = Bar()
+    b.recordable = True
+    b.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    b.area = lambda: Rect(0, 0, wide, 1040)
+    b.describe("show", "controls", "openrouter/anthropic/claude-opus-5-6", "medium", "ctrl+shift+alt+space")
+    b.aim(target)
+    b.show()
+    BARS[name](b)
+    b.fit()
+    return b
+
+
+def real_fonts() -> None:
+    """Without a screen Qt has only a stand-in font, that is much wider than the one people see."""
+    for file in ("segoeui.ttf", "seguisb.ttf"):
+        QFontDatabase.addApplicationFont(str(Path(os.environ["WINDIR"]) / "Fonts" / file))
+
+
+def cut_off(b: Bar) -> list[str]:
+    """What does not fit in the bar, or lies on top of something else."""
+    room = b.rect().adjusted(MARGIN, MARGIN, -MARGIN, -MARGIN)
+    bad, seen = [], []
+    for w in b.findChildren(QWidget):
+        if not w.isVisible() or w.window() is not b or not isinstance(w, (Button, QLabel, QTextBrowser)):
+            continue
+        at, name = QRect(w.mapTo(b, QPoint(0, 0)), w.size()), w.objectName() + ":" + getattr(w, "text", str)()[:30]
+        if not room.contains(at):
+            bad.append(f"outside {name}")
+        if w.objectName() in ("main", "quiet") and w.width() < w.sizeHint().width():
+            bad.append(f"cut {name}")
+        least = w.sizeHint().height() if isinstance(w, Button) else w.fontMetrics().height()
+        if w.height() < least:
+            bad.append(f"flat {name}")
+        if isinstance(w, QLabel) and w.wordWrap() and w.height() < w.heightForWidth(w.width()):
+            bad.append(f"cut {name}")
+        bad += [f"{name} on {other}" for r, other in seen if r.intersects(at)]
+        seen.append((at, name))
+    return bad
+
+
+def check(widths: tuple[int, ...] = (340, 384, 500, 800, 1920, 3840)) -> list[str]:
+    found = []
+    for wide in widths:
+        for name in BARS:
+            for target in ("New parcel", LONG * 2):
+                b = bar_in(name, wide, target)
+                found += [f"{name} at {wide}: {what}" for what in cut_off(b)]
+                size = b.size()
+                QApplication.processEvents()  # Qt arranges some of it later, which must not change anything
+                found += [f"{name} at {wide}, later: {what}" for what in cut_off(b)]
+                column = b.column
+                needs = (column.totalHeightForWidth(b.width()) if column.hasHeightForWidth()
+                         else column.totalSizeHint().height())
+                if b.size() != size or b.height() != needs:
+                    found.append(f"{name} at {wide}: not the height that it needs")
+                b.hide()
+                b.deleteLater()
+    return found
+
+
+def side_by_side(shots: list, columns: int) -> object:
     from PySide6.QtGui import QPainter, QPixmap
+    ratio = shots[0].devicePixelRatio()
+    piles = [shots[i::columns] for i in range(columns)]
+    wide = max(s.width() for s in shots)
+    whole = QPixmap(wide * columns, max(sum(s.height() for s in pile) for pile in piles))
+    whole.fill(Qt.GlobalColor.gray)
+    p = QPainter(whole)
+    for i, pile in enumerate(piles):
+        y = 0
+        for shot in pile:
+            p.drawPixmap(round(i * wide / ratio), round(y / ratio), shot)
+            y += shot.height()
+    p.end()
+    return whole
+
+
+def main() -> None:
     app = QApplication([])
-    shots = []
+    win32.activate = lambda hwnd, timeout=0: True
+    if sys.argv[1:] == ["--check"]:
+        print("\n".join(check()) or "all fits")
+        return
+    shots, bars = [], []
     for look in THEMES.values():
         theme.current = lambda look=look: look
         page = gallery()
@@ -90,13 +204,16 @@ def main() -> None:
         app.processEvents()
         shots.append(page.grab())
         page.hide()
-    whole = QPixmap(sum(s.width() for s in shots), max(s.height() for s in shots))
-    p, x = QPainter(whole), 0
-    for shot in shots:
-        p.drawPixmap(x, 0, shot)
-        x += shot.width()
-    p.end()
-    whole.save(sys.argv[1])
+    side_by_side(shots, len(shots)).save(sys.argv[1])
+    for name in BARS:
+        for look in (theme.LIGHT, theme.DARK):
+            theme.current = lambda look=look: look
+            b = bar_in(name)
+            app.processEvents()
+            bars.append(b.grab())
+            b.hide()
+    if sys.argv[2:]:
+        side_by_side(bars, 4).save(sys.argv[2])
 
 
 if __name__ == "__main__":

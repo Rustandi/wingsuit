@@ -214,6 +214,8 @@ class FakeStage:
         self.said: list[tuple[str, bool]] = []
         self.took_over: list[bool] = []
         self.holds = 0
+        self.steps: list[tuple[str, str]] = []
+        self.guided: list[str] = []
         self.cleared = 0
         self.writing = False
 
@@ -233,6 +235,12 @@ class FakeStage:
 
     def held(self) -> None:
         self.holds += 1
+
+    def step(self, text: str, owner: str) -> None:
+        self.steps.append((text, owner))
+
+    def guiding(self, text: str) -> None:
+        self.guided.append(text)
 
     def make_way(self, rect: Rect) -> None: ...
 
