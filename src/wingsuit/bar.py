@@ -5,9 +5,8 @@ from __future__ import annotations
 import threading
 from dataclasses import dataclass, field
 
-from PySide6.QtCore import QPoint, QRectF, QSize, Qt, QTimer, QUrl, Signal, SignalInstance
+from PySide6.QtCore import QPoint, QRectF, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import (
-    QAction,
     QColor,
     QCursor,
     QDesktopServices,
@@ -23,10 +22,7 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
-    QMenu,
     QPlainTextEdit,
-    QPushButton,
-    QSizePolicy,
     QTextBrowser,
     QVBoxLayout,
     QWidget,
@@ -34,6 +30,7 @@ from PySide6.QtWidgets import (
 
 from wingsuit import theme, win32
 from wingsuit.config import MODES, SCOPES
+from wingsuit.controls import Button, Chip, Elided, IconButton, Status
 from wingsuit.overlay import hide_from_capture
 from wingsuit.win32 import Rect
 
@@ -59,20 +56,6 @@ class Question:
     def settle(self, answer: str) -> None:
         self.answer = answer
         self.done.set()
-
-
-class Elided(QLabel):
-    """One line that ends in … when it does not fit."""
-
-    def __init__(self, name: str) -> None:
-        super().__init__(objectName=name)
-        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
-
-    def paintEvent(self, _: object) -> None:
-        p = QPainter(self)
-        p.setPen(self.palette().color(self.foregroundRole()))
-        text = self.fontMetrics().elidedText(self.text(), Qt.TextElideMode.ElideRight, self.width())
-        p.drawText(self.rect(), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, text)
 
 
 class Field(QPlainTextEdit):
@@ -110,59 +93,6 @@ class Field(QPlainTextEdit):
             super().keyPressEvent(e)
 
 
-class Spinner(QWidget):
-    def __init__(self) -> None:
-        super().__init__()
-        self.setFixedSize(16, 16)
-        self._turn = 0
-        self._timer = QTimer(self, interval=40)
-        self._timer.timeout.connect(self._next)
-
-    def _next(self) -> None:
-        self._turn = (self._turn + 14) % 360
-        self.update()
-
-    def showEvent(self, _: object) -> None:
-        self._timer.start()
-
-    def hideEvent(self, _: object) -> None:
-        self._timer.stop()
-
-    def paintEvent(self, _: object) -> None:
-        p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        p.setPen(QPen(theme.spectrum(0, 16, 16, 0), 2.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-        p.drawArc(QRectF(2, 2, 12, 12), -self._turn * 16, 270 * 16)
-
-
-class IconButton(QPushButton):
-    def __init__(self, shape: str, label: str, size: int = 34) -> None:
-        super().__init__()
-        self.shape, self.level = shape, 0.0  # level: how loud the person talks, for the microphone
-        self.setAccessibleName(label)
-        self.setToolTip(label)
-        self.setFixedSize(size, size)
-        self.setIconSize(QSize(20, 20) if size >= 34 else QSize(17, 17))
-        self.setStyleSheet("padding: 0;")
-        self.setCursor(Qt.CursorShape.PointingHandCursor)
-
-    def tint(self, color: str) -> None:
-        self.setIcon(theme.icon(self.shape, color))
-
-    def paintEvent(self, e: object) -> None:
-        if self.level > 0:
-            p = QPainter(self)
-            p.setRenderHint(QPainter.RenderHint.Antialiasing)
-            glow = QColor(theme.current().accent)
-            glow.setAlphaF(0.35)
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(glow)
-            size = self.width() * (0.62 + 0.38 * min(1.0, self.level))
-            p.drawEllipse(QRectF(self.rect()).center(), size / 2, size / 2)
-            p.end()
-        super().paintEvent(e)
-
-
 class Bar(QWidget):
     sent = Signal(str)
     stopped = Signal()
@@ -194,7 +124,7 @@ class Bar(QWidget):
         self._held = False
         self._build()
         self.retheme()
-        QGuiApplication.styleHints().colorSchemeChanged.connect(lambda _: self.retheme())
+        theme.Watch(self).changed.connect(self.retheme)
 
     # ---- parts --------------------------------------------------------------------------------------------------------
     def _build(self) -> None:
@@ -212,23 +142,23 @@ class Bar(QWidget):
         self.status = QWidget()
         row = QHBoxLayout(self.status)
         row.setContentsMargins(0, 0, 0, 0)
-        row.setSpacing(9)
-        self.spinner, self.doing = Spinner(), Elided("doing")
-        self.stop_button = QPushButton("Stop", objectName="quiet")
+        row.setSpacing(8)
+        self.now = Status()
+        self.doing = self.now.words
+        self.stop_button = Button("Stop")
         self.stop_button.setToolTip("Stop (Esc twice, anywhere)")
         self.stop_button.clicked.connect(lambda: (self.allowed if self._halted else self.stopped).emit())
-        self.pause_button = QPushButton("Pause", objectName="quiet")
+        self.pause_button = Button("Pause")
         self.pause_button.clicked.connect(lambda: (self.resumed if self._held else self.paused).emit())
-        self.take_button = QPushButton("Take over", objectName="quiet")
+        self.take_button = Button("Take over")
         self.take_button.setToolTip("You have control, and it looks again when you resume")
         self.take_button.clicked.connect(self.took)
-        for part, stretch in ((self.spinner, 0), (self.doing, 1), (self.pause_button, 0), (self.take_button, 0),
-                              (self.stop_button, 0)):
+        for part, stretch in ((self.now, 1), (self.pause_button, 0), (self.take_button, 0), (self.stop_button, 0)):
             row.addWidget(part, stretch)
 
         self.card = QFrame(objectName="card")
         inside = QVBoxLayout(self.card)
-        inside.setContentsMargins(14, 12, 14, 12)
+        inside.setContentsMargins(16, 12, 16, 12)
         inside.setSpacing(4)
         self.asked, self.detail = QLabel(objectName="question"), QLabel(objectName="detail")
         for label in (self.asked, self.detail):
@@ -237,7 +167,8 @@ class Bar(QWidget):
             inside.addWidget(label)
         buttons = QHBoxLayout()
         buttons.setContentsMargins(0, 8, 0, 0)
-        self.no, self.yes = QPushButton("No", objectName="quiet"), QPushButton("Yes", objectName="main")
+        buttons.setSpacing(8)
+        self.no, self.yes = Button("No"), Button("Yes", "main")
         self.no.clicked.connect(lambda: self.reply_to_question("no"))
         self.yes.clicked.connect(lambda: self.reply_to_question("yes"))
         buttons.addStretch(1)
@@ -254,18 +185,19 @@ class Bar(QWidget):
         self.field.entered.connect(self._send)
         self.field.left.connect(self.put_away)
         self.field.focused.connect(self._note_typing)
-        self.send_button = IconButton("send", "Send")
-        self.send_button.setObjectName("main")
+        self.send_button = IconButton("send", "Send", kind="main")
         self.send_button.clicked.connect(self._send)
         entry.addWidget(self.mic, 0, Qt.AlignmentFlag.AlignBottom)
         entry.addWidget(self.field, 1, Qt.AlignmentFlag.AlignVCenter)
         entry.addWidget(self.send_button, 0, Qt.AlignmentFlag.AlignBottom)
 
         foot = QHBoxLayout()
-        foot.setSpacing(2)
-        self.mode_button = self._chip("What it may do", MODES, MODE_HELP, self.mode_chosen)
-        self.scope_button = self._chip(SCOPE_NOTE, SCOPES, SCOPE_HELP, self.scope_chosen)
-        self.model_button = QPushButton(objectName="chip")
+        foot.setSpacing(4)
+        self.mode_button = Chip("What it may do", MODES, MODE_HELP)
+        self.mode_button.chosen.connect(self.mode_chosen)
+        self.scope_button = Chip("What Wingsuit may see", SCOPES, SCOPE_HELP, SCOPE_NOTE, "Sees: ")
+        self.scope_button.chosen.connect(self.scope_chosen)
+        self.model_button = Button("", "chip")
         self.model_button.setToolTip("Model, voice and other settings")
         self.model_button.clicked.connect(lambda: self.chosen.emit("settings"))
         foot.addWidget(self.mode_button)
@@ -275,7 +207,7 @@ class Bar(QWidget):
         self.icons = [self.mic]
         for shape, label, what in (("new", "New conversation", "new"), ("outside", "See every step in Freehand", "outside"),
                                    ("settings", "Settings", "settings"), ("close", "Hide", "")):
-            button = IconButton(shape, label, 28)
+            button = IconButton(shape, label, 32)
             button.clicked.connect(lambda _=False, w=what: self.chosen.emit(w) if w else self.put_away())
             foot.addWidget(button)
             self.icons.append(button)
@@ -285,26 +217,13 @@ class Bar(QWidget):
             part.hide()
         column.addLayout(entry)
         column.addLayout(foot)
-        for button in self.findChildren(QPushButton):
-            button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         self._written()
-
-    def _chip(self, tip: str, names: dict[str, str], tips: dict[str, str], chosen: SignalInstance) -> QPushButton:
-        button = QPushButton(objectName="chip")
-        button.setToolTip(tip)
-        menu = QMenu(self)
-        for key, name in names.items():
-            action = QAction(f"{name}  ·  {tips[key]}", menu)
-            action.triggered.connect(lambda _=False, k=key: chosen.emit(k))
-            menu.addAction(action)
-        button.setMenu(menu)
-        return button
 
     def retheme(self) -> None:
         t = theme.current()
         self.setStyleSheet(theme.style(t))
         for button in self.icons:
-            button.tint(t.muted)
+            button.tint(t.accent if button.level else t.muted)
         self.send_button.tint(t.on_accent)
         self.update()
 
@@ -320,9 +239,7 @@ class Bar(QWidget):
         path = QPainterPath()
         path.addRoundedRect(body.adjusted(0.5, 0.5, -0.5, -0.5), 18, 18)
         p.fillPath(path, QColor(t.back))
-        working = self.status.isVisible() and not (self._halted or self._held)
-        p.setPen(QPen(theme.spectrum(body.left(), body.bottom(), body.right(), body.top()), 1.6) if working
-                 else QPen(QColor(t.hair), 1))
+        p.setPen(QPen(QColor(t.hair), 1))
         p.setBrush(Qt.BrushStyle.NoBrush)
         p.drawPath(path)
 
@@ -421,13 +338,13 @@ class Bar(QWidget):
 
     # ---- what it shows --------------------------------------------------------------------------------------------------
     def describe(self, mode: str, scope: str, model: str, effort: str, shortcut: str) -> None:
-        self.mode_button.setText(f"{MODES[mode]} ▾")
-        self.scope_button.setText(f"Sees: {SCOPES[scope]} ▾")
-        self.scope_button.setAccessibleName(f"What Wingsuit may see: {SCOPES[scope]}")
+        self.mode_button.pick(mode)
+        self.scope_button.pick(scope)
         name = model or "Freehand's model"
         short = self.model_button.fontMetrics().elidedText(name, Qt.TextElideMode.ElideMiddle, MODEL_MAX)
         self.model_button.setText("  ·  ".join(filter(None, [short, effort])))
         self.model_button.setToolTip(f"{name}\nModel, voice and other settings")
+        self.model_button.setAccessibleName(f"Model: {name}. Opens the settings")
         self.shortcut = " + ".join(k.capitalize() for k in shortcut.split("+"))
         self.listen("")
 
@@ -471,18 +388,16 @@ class Bar(QWidget):
         """Paused, or the person has control."""
         self._halted = False
         self._hold(True)
-        self.doing.setText(text)
+        self.now.tell("paused", text)
         self.stop_button.setText("Stop")
-        self.spinner.hide()
         self.status.show()
         self.fit()
 
     def working(self, text: str) -> None:
         self._halted = False
         self._hold(False)
-        self.doing.setText(text)
+        self.now.tell("running", text)
         self.stop_button.setText("Stop")
-        self.spinner.show()
         if not self.status.isVisible():
             self.status.show()
             self.fit()
@@ -490,9 +405,8 @@ class Bar(QWidget):
     def halted(self, text: str) -> None:
         self._halted = True
         self._hold(False, buttons=False)
-        self.doing.setText(text)
+        self.now.tell("stopped", text)
         self.stop_button.setText("Allow again")
-        self.spinner.hide()
         self.status.show()
         self.fit()
 

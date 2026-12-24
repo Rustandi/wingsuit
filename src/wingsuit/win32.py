@@ -43,6 +43,10 @@ class INPUT(C.Structure):
     _fields_ = [("type", W.DWORD), ("event", _Event)]
 
 
+class HIGHCONTRASTW(C.Structure):
+    _fields_ = [("cbSize", W.UINT), ("dwFlags", W.DWORD), ("lpszDefaultScheme", W.LPWSTR)]
+
+
 class PROCESSENTRY32W(C.Structure):
     _fields_ = [("dwSize", W.DWORD), ("cntUsage", W.DWORD), ("th32ProcessID", W.DWORD),
                 ("th32DefaultHeapID", C.c_size_t), ("th32ModuleID", W.DWORD), ("cntThreads", W.DWORD),
@@ -89,6 +93,8 @@ for _name, _result, *_args in (
     ("SetWindowLongPtrW", C.c_ssize_t, W.HWND, C.c_int, C.c_ssize_t),
     ("SetWindowPos", W.BOOL, W.HWND, W.HWND, C.c_int, C.c_int, C.c_int, C.c_int, W.UINT),
     ("SetProcessDpiAwarenessContext", W.BOOL, C.c_void_p),
+    ("SystemParametersInfoW", W.BOOL, W.UINT, W.UINT, C.c_void_p, W.UINT),
+    ("GetSysColor", W.DWORD, C.c_int),
 ):
     declare(user32, _name, _result, *_args)
 declare(kernel32, "CreateToolhelp32Snapshot", W.HANDLE, W.DWORD, W.DWORD)
@@ -158,6 +164,23 @@ class Monitor(NamedTuple):
     work: Rect
     primary: bool
     scale: float
+
+
+def high_contrast() -> bool:
+    """Whether the person chose one of Windows' contrast themes."""
+    info = HIGHCONTRASTW(cbSize=C.sizeof(HIGHCONTRASTW))
+    return bool(user32.SystemParametersInfoW(0x42, info.cbSize, C.byref(info), 0) and info.dwFlags & 1)
+
+
+def reduced_motion() -> bool:
+    """Whether the person turned off "Animation effects" in Windows."""
+    on = W.BOOL(True)
+    return bool(user32.SystemParametersInfoW(0x1042, 0, C.byref(on), 0)) and not on.value
+
+
+def system_color(index: int) -> str:
+    value = user32.GetSysColor(index)  # 0x00BBGGRR
+    return f"#{value & 0xFF:02x}{value >> 8 & 0xFF:02x}{value >> 16 & 0xFF:02x}"
 
 
 def be_dpi_aware() -> None:

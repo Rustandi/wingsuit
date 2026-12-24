@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
 
 from wingsuit import theme
 from wingsuit.config import MODES, PACES, SCOPES, SHORTCUTS
+from wingsuit.controls import TARGET, Button
 from wingsuit.inputs import BadKey, parse_chord
 from wingsuit.voice import SIZES, microphones
 
@@ -50,9 +51,9 @@ class Check(QCheckBox):
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         box = QRectF(4.5, (self.height() - 17) / 2, 17, 17)
         if self.hasFocus():
-            p.setPen(QPen(QColor(t.accent), 1.4))
-            p.drawRoundedRect(box.adjusted(-3, -3, 3, 3), 7, 7)
-        p.setPen(QPen(QColor(t.accent if on else t.muted), 1.2))
+            p.setPen(QPen(QColor(t.focus), 2))
+            p.drawRoundedRect(box.adjusted(-3.5, -3.5, 3.5, 3.5), 8, 8)
+        p.setPen(QPen(QColor(t.accent if on else t.edge), 1.2))
         p.setBrush(QColor(t.accent if on else t.raised))
         p.drawRoundedRect(box, 4.5, 4.5)
         if on:
@@ -72,20 +73,9 @@ class Settings(QDialog):
         super().__init__(parent)
         self.setWindowTitle("Wingsuit settings")
         self.setWindowIcon(theme.logo_icon())
-        t = theme.current()
-        self.setStyleSheet(theme.style(t) + f"""
-            QDialog {{ background: {t.back}; }}
-            QComboBox, QPlainTextEdit {{ background: {t.raised}; border: 1px solid {t.hair}; border-radius: 8px;
-                padding: 6px 8px; selection-background-color: {t.accent}; selection-color: {t.on_accent}; }}
-            QComboBox:focus, QPlainTextEdit:focus {{ border-color: {t.accent}; }}
-            QComboBox::drop-down {{ border: 0; width: 28px; }}
-            QScrollArea, QScrollArea > QWidget > QWidget {{ background: transparent; }}
-            QComboBox QAbstractItemView {{ background: {t.back}; border: 1px solid {t.hair}; }}
-            QLabel#problem {{ color: #e5484d; }}
-            QPushButton {{ border: 1px solid {t.hair}; min-width: 76px; }}""")
         form = QFormLayout()
-        form.setHorizontalSpacing(18)
-        form.setVerticalSpacing(10)
+        form.setHorizontalSpacing(16)
+        form.setVerticalSpacing(12)
         form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
 
         self.shortcut = self._choice(form, "Shortcut", SHORTCUTS, settings["shortcut"], free=True)
@@ -119,8 +109,9 @@ class Settings(QDialog):
 
         self.problem = QLabel(objectName="problem")
         self.problem.hide()
-        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
-        buttons.button(QDialogButtonBox.StandardButton.Save).setObjectName("main")
+        buttons = QDialogButtonBox()
+        buttons.addButton(Button("Save", "main"), QDialogButtonBox.ButtonRole.AcceptRole)
+        buttons.addButton(Button("Cancel"), QDialogButtonBox.ButtonRole.RejectRole)
         buttons.accepted.connect(self._save)
         buttons.rejected.connect(self.reject)
         body, area = QWidget(), QScrollArea()
@@ -132,13 +123,28 @@ class Settings(QDialog):
         area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         area.viewport().setAutoFillBackground(False)
         column = QVBoxLayout(self)
-        column.setContentsMargins(22, 20, 10, 18)
-        column.setSpacing(14)
+        column.setContentsMargins(24, 20, 12, 20)
+        column.setSpacing(16)
         column.addWidget(area, 1)
         column.addWidget(self.problem)
         column.addWidget(buttons)
-        wanted = form.totalHeightForWidth(WIDTH - 32) + buttons.sizeHint().height() + 56
+        self.retheme()
+        theme.Watch(self).changed.connect(self.retheme)
+        wanted = form.totalHeightForWidth(WIDTH - 36) + buttons.sizeHint().height() + 56
         self.resize(WIDTH, min(wanted, self.screen().availableGeometry().height() - 60))
+
+    def retheme(self) -> None:
+        t = theme.current()
+        self.setStyleSheet(theme.style(t) + f"""
+            QDialog {{ background: {t.back}; }}
+            QComboBox, QPlainTextEdit {{ background: {t.raised}; border: 1px solid {t.edge}; border-radius: 8px;
+                padding: 8px; selection-background-color: {t.accent}; selection-color: {t.on_accent}; }}
+            QComboBox:focus, QPlainTextEdit:focus {{ border: 2px solid {t.focus}; padding: 7px; }}
+            QComboBox::drop-down {{ border: 0; width: 28px; }}
+            QScrollArea, QScrollArea > QWidget > QWidget {{ background: transparent; }}
+            QComboBox QAbstractItemView {{ background: {t.back}; border: 1px solid {t.edge}; }}
+            QLabel#problem {{ color: {t.stop}; }}
+            QPushButton {{ min-width: 76px; }}""")
 
     def _choice(self, form: QFormLayout, label: str, values: Any, value: str, names: list[str] | None = None,
                 free: bool = False) -> QComboBox:
@@ -151,11 +157,13 @@ class Settings(QDialog):
             box.setCurrentText(value)
         else:
             box.setCurrentIndex(max(0, box.findData(value)))
+        box.setAccessibleName(label)
         form.addRow(label, box)
         return box
 
     def _check(self, form: QFormLayout, label: str, on: bool) -> QCheckBox:
         box = Check(label)
+        box.setMinimumHeight(TARGET)
         box.setChecked(on)
         form.addRow("", box)
         return box
@@ -164,6 +172,7 @@ class Settings(QDialog):
         box = QPlainTextEdit(text)
         box.setFixedHeight(height)
         box.setTabChangesFocus(True)
+        box.setAccessibleName(label)
         form.addRow(label, box)
         return box
 
