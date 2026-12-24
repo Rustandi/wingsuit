@@ -36,6 +36,7 @@ PERSON_LIMIT_S = 90
 HOLD_S = 90  # how long a command waits for Resume, before its model is told to stop waiting
 DOUBLE_CLICK_S = win32.user32.GetDoubleClickTime() / 1000
 ENDING_S = 3  # how long a command may take to notice that it was stopped
+LOST_S = 1.5  # apps drop and rebuild their controls while they redraw
 FOCUS_S = 0.4  # how long an app may take to move the keyboard from one field to another
 KEY_LANDS_S = 0.15  # how long a key may take to move the keyboard, before one that would press a button
 LINES = 150
@@ -127,6 +128,10 @@ class TakenOver(Exception):
 
 class Moved(Exception):
     """The right thing, but no longer at that point."""
+
+
+class Unseen(Exception):
+    """What a drawing belongs to is there, but cannot be seen now."""
 
 
 @dataclass
@@ -342,6 +347,7 @@ class Engine:
         self._shared = False  # the person used the mouse or keyboard during this command
         self._awake: set[int] = set()
         self._observed = itertools.count(1)
+        self._drew = ""  # the conversation that the drawings on the screen are of
         self._clicked = (0.0, (0, 0), 0)  # when, where and in which window it clicked last
 
     # ---- what the person allows -------------------------------------------------------------------------------------
@@ -1629,6 +1635,9 @@ class Engine:
         return Reply("Shown.")
 
     def drawing(self, client: Client, a: Any) -> Reply:
+        if self._drew and self._drew != self._who:
+            self.stage.clear()  # what somebody else explained
+        self._drew = self._who
         text = " ".join(getattr(a, "text", None) or [])
         style = {"text": text, "color": a.color, "back": a.back, "size": a.size, "seconds": a.seconds}
         if a.command in ("point", "circle", "box", "spotlight"):
@@ -1641,7 +1650,7 @@ class Engine:
             rect = spot.rect or Rect(x - 14, y - 14, 28, 28)
             self.stage.make_way(rect)
             self.stage.show(Mark(a.command, knob(spot.control, rect) if a.command == "point" else rect,
-                                 control=spot.control, **self.anchor(spot.hwnd), **style))
+                                 control=spot.control, **self.anchor(spot), **style))
             if not a.wait:
                 return Reply(f'Drawn at "{spot.label}".')
             self._run.settled = False  # it asks for their click
@@ -1654,47 +1663,98 @@ class Engine:
                          "still there.")
         if a.command == "arrow":
             start, end = self.spot(client, a.start), self.spot(client, a.end)
-            self.stage.show(Mark("arrow", points=(start.point, end.point), **self.anchor(end.hwnd), **style))
+            self.stage.show(Mark("arrow", points=(start.point, end.point), **self.anchor(end), **style))
         elif a.command == "write":
             spot = self.spot(client, a.at)
-            self.stage.show(Mark("text", points=(spot.point,), **self.anchor(spot.hwnd), **style))
+            self.stage.show(Mark("text", points=(spot.point,), **self.anchor(spot), **style))
         else:
             spots = [self.spot(client, p) for p in a.points]
             if len(spots) < 2:
                 raise Refused("`draw` needs at least two X,Y points.")
-            self.stage.show(Mark("draw", points=tuple(s.point for s in spots), **self.anchor(spots[0].hwnd), **style))
+            self.stage.show(Mark("draw", points=tuple(s.point for s in spots), **self.anchor(spots[0]), **style))
         return Reply("Drawn.")
 
-    def anchor(self, hwnd: int) -> dict[str, Any]:
-        top = win32.root(hwnd) if hwnd else self.front().hwnd
+    def anchor(self, spot: Spot) -> dict[str, Any]:
+        top = win32.root(spot.hwnd) if spot.hwnd else win32.under(*spot.point) or self.front().hwnd
         return {"hwnd": top, "frame": win32.frame(top)}
 
     def where(self, mark: Mark) -> Rect | None:
-        """Where the thing a mark belongs to is now, or None when it is gone or out of sight."""
+        """Where the thing a mark belongs to is now, or None when it is gone. Raises Unseen while it is out of sight, and
+        whatever the reader raises when the app does not answer."""
         w = win32.window(mark.hwnd)
-        if w is None or w.minimized or win32.cloaked(mark.hwnd) or not self.policy.sees or self.is_private(w):
+        if w is None or not self.policy.sees or self.is_private(w):
             return None
+        if w.minimized or win32.cloaked(mark.hwnd):
+            raise Unseen
         if mark.control is None:
-            return w.rect
-        now = self.reader.refresh(mark.control)
-        seen = now.rect.meet(w.rect) if now and not now.offscreen else None
-        return knob(now, seen) if seen and mark.kind == "point" else seen
+            at = w.rect
+            dx, dy = (at.x - mark.frame.x, at.y - mark.frame.y) if mark.frame else (0, 0)
+            points = [(x + dx, y + dy) for x, y in (mark.points or probes(mark.rect or at))]
+        else:
+            now = self.reader.refresh(mark.control)
+            if now is None or (now.role, now.name) != (mark.control.role, mark.control.name):
+                return None  # lists reuse a row for whatever was scrolled to
+            seen = now.rect.meet(w.rect)
+            if seen is None or now.offscreen:
+                raise Unseen
+            at = knob(now, seen) if mark.kind == "point" else seen
+            points = probes(at)
+        if all(self.behind(mark, p) for p in points):
+            raise Unseen
+        return at
+
+    def behind(self, mark: Mark, point: tuple[int, int]) -> bool:
+        """Whether another window is in front of it there. The bar is not: it moves out of the way."""
+        top = win32.under(*point)
+        return bool(top) and win32.pid_of(top) != os.getpid() and bool(
+            self.cover(Spot(point, "", control=mark.control, hwnd=mark.hwnd)))
+
+    def parts(self, top: int) -> set[int]:
+        """The window, and its open menus and lists, but not its dialogs: those are something else to click on."""
+        w = win32.window(top)
+        return {h for h in self.scope(w) if h == top or win32.is_popup(h)} if w else set()
 
     def clicked(self, spot: Spot, rect: Rect, seconds: float) -> bool:
-        start = time.monotonic()
-        looked = start
+        """Whether the person clicks on the thing itself. The same place in another window does not count."""
+        start = judged = looked = time.monotonic()
+        top = win32.root(spot.hwnd) if spot.hwnd else win32.under(*spot.point)
+        frame, first, own, gone = win32.frame(top) if top else None, rect, self.parts(top), 0.0
         while time.monotonic() - start < seconds:
             self.heed()
             self.insist(self.policy.against_seeing())
-            at, x, y = self.watcher.last_click
-            if at > start and rect.grow(8).holds(x, y):
-                return True
-            if spot.control and time.monotonic() - looked > 0.4:
+            at, x, y, hwnd = self.watcher.last_click
+            if at > judged:
+                judged = at
+                own |= self.parts(top)
+                if rect.holds(x, y) and hwnd in own:
+                    return True
+            if time.monotonic() - looked > 0.25:
                 looked = time.monotonic()
-                now = self.reader.refresh(spot.control)
-                rect = now.rect if now and now.rect.w else rect
+                own |= self.parts(top)  # and those from before: a list closes when it is clicked
+                w = win32.window(top)
+                now = None
+                try:
+                    now = self.reader.refresh(spot.control) if spot.control and w else None
+                except (Unreadable, OSError):
+                    continue  # the app is busy
+                if w and frame and not spot.control:
+                    rect = first._replace(x=first.x + w.rect.x - frame.x, y=first.y + w.rect.y - frame.y)
+                there = bool(w) and (not spot.control or (now is not None and now.name == spot.control.name))
+                if there:
+                    gone = 0.0
+                    rect = now.rect if now and now.rect.w else rect
+                elif gone and looked - gone > LOST_S:
+                    self.stage.clear()
+                    raise Changed(f'"{spot.label}" is no longer there, and the person had not clicked it. `look` first.')
+                else:
+                    gone = gone or looked
             time.sleep(0.04)
         return False
+
+
+def probes(r: Rect) -> list[tuple[int, int]]:
+    """Some points in it. It counts as covered when all of them are, so a tooltip over one of them does not matter."""
+    return [r.center, (r.x + r.w // 5, r.y + r.h // 5), (r.right - 1 - r.w // 5, r.bottom - 1 - r.h // 5)]
 
 
 def knob(c: Control | None, r: Rect) -> Rect:

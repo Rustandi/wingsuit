@@ -418,7 +418,7 @@ def test_a_click_that_it_asked_for_is_no_takeover(strict, desk, form):
     def person():
         time.sleep(0.15)
         strict.watcher.touch()
-        strict.watcher.last_click = (time.monotonic(), *save.rect.center)
+        strict.watcher.last_click = (time.monotonic(), *save.rect.center, form.hwnd)
 
     strict("click", "To")
     threading.Thread(target=person).start()

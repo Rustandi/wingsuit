@@ -153,7 +153,7 @@ class App(QObject):
         self.watcher = Watcher(self.on_esc_twice, self.hotkey.emit, [self.settings["shortcut"], *SHORTCUTS])
         self.engine = Engine(self.stage, self.watcher, self.settings)
         self.stage.began = self.engine.began
-        self.overlay = Overlay(self.engine.where, self.settings["recordable"])
+        self.overlay = Overlay(self.engine.where, self.settings["recordable"], self.bar.outline)
         self.engine.hands.on_move = self.pointer.emit
         self.freehand = self.conversation()
         self.ear, self.mouth = Ear(self.level.emit), Mouth()
@@ -624,6 +624,7 @@ class App(QObject):
         if not self.engine.handoff.held:
             return
         self.engine.give_back()
+        self.overlay.clear()  # they may have changed what it pointed at
         if self.busy or self.engine.running():
             self.bar.working("Going on")
         else:  # its task ended meanwhile, and nothing goes on by itself

@@ -1242,3 +1242,20 @@ def test_a_question_is_read_aloud_without_its_details(app):
     assert "Mail" not in said
     app.stop()
     finish(thread)
+
+
+def test_resuming_removes_the_drawings(app):
+    working(app)
+    app.stage.show(Mark("circle", Rect(10, 10, 50, 20)))
+    until(lambda: app.overlay.drawn)
+    app.pause()
+    assert app.overlay.drawn
+    app.resume()
+    assert not app.overlay.drawn
+
+
+def test_labels_know_where_the_bar_is(app):
+    assert app.overlay.bar() is None
+    app.bar.open(focus=False)
+    app.bar.hwnd = 0
+    assert app.overlay.bar == app.bar.outline

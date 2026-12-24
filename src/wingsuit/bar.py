@@ -408,11 +408,17 @@ class Bar(QWidget):
         self.move(x - MARGIN, y - MARGIN)
         self.update()
 
+    def outline(self) -> Rect | None:
+        """The part of the screen that it takes, in real pixels. Safe to call from any thread."""
+        if not self.hwnd or not win32.user32.IsWindowVisible(self.hwnd):
+            return None
+        return win32.frame(self.hwnd).grow(-round(MARGIN * self._ratio))
+
     def covers(self, rect: Rect) -> bool:
         """Whether it is in front of that part of the screen. Safe to call from any thread."""
-        if not self.hwnd or not win32.user32.IsWindowVisible(self.hwnd):
+        mine = self.outline()
+        if mine is None:
             return False
-        mine = win32.frame(self.hwnd).grow(-round(MARGIN * self._ratio))
         if rect.w * rect.h > 200_000:  # a page or a canvas: only its middle is used
             rect = Rect(rect.center[0] - 30, rect.center[1] - 30, 60, 60)
         return mine.meet(rect.grow(10)) is not None

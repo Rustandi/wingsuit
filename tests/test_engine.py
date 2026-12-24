@@ -682,7 +682,7 @@ def test_pointing_waits_for_the_persons_click(rig, desk, form):
     def person():
         time.sleep(0.2)
         desk.clicked(save)
-        rig.watcher.last_click = (time.monotonic(), *save.rect.center)
+        rig.watcher.last_click = (time.monotonic(), *save.rect.center, form.hwnd)
 
     rig("look")
     threading.Thread(target=person).start()
@@ -710,7 +710,7 @@ def test_a_click_on_the_words_of_a_checkbox_counts_too(rig, desk, form):
 
     def person():
         time.sleep(0.1)
-        rig.watcher.last_click = (time.monotonic(), 230, 410)
+        rig.watcher.last_click = (time.monotonic(), 230, 410, form.hwnd)
 
     threading.Thread(target=person).start()
     assert 'The person clicked "Gift wrap".' in rig("point", "Gift wrap", "Click here", "--wait", "3").text

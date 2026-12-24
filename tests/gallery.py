@@ -1,6 +1,6 @@
 """Every control in every state, with invented words. As a program it paints them into a picture, without a window:
 
-    uv run python tests/gallery.py controls.png bars.png
+    uv run python tests/gallery.py controls.png bars.png drawings.png
 """
 
 from __future__ import annotations
@@ -194,6 +194,39 @@ def check(widths: tuple[int, ...] = (340, 384, 500, 800, 1920, 3840)) -> list[st
     return found
 
 
+# ---- drawings over the screen ------------------------------------------------------------------------------------------------
+def drawings(page: str) -> object:
+    """An invented form in the colour *page*, with marks at its corners and in the middle."""
+    from PySide6.QtGui import QColor, QPainter, QPixmap
+
+    from wingsuit import overlay
+    from wingsuit.engine import Mark
+    from wingsuit.win32 import Monitor
+    area = Rect(0, 0, 900, 560)
+    things = {"Gift wrap": Rect(380, 250, 140, 28), "Size": Rect(20, 30, 120, 28), "Save": Rect(790, 510, 90, 32),
+              "Send request": Rect(560, 120, 130, 34)}
+    marks = [Mark("point", things["Gift wrap"], text="Click here to add gift wrap"),
+             Mark("circle", things["Size"], text="Wählen Sie hier die Größe der Paketanforderung"),
+             Mark("box", things["Save"], text="Then save it"),
+             Mark("arrow", points=((640, 330), (630, 158)), text="And this sends it"),
+             Mark("text", points=((60, 440),), text="Words can stand anywhere", color=page)]
+    drawn = [overlay.Drawn(m, rect=m.rect) for m in marks]
+    overlay.arrange(drawn, [Monitor("one", area, area, True, 1.0)], [Rect(200, 500, 420, 60)])
+    picture = QPixmap(area.w, area.h)
+    picture.fill(QColor(page))
+    p = QPainter(picture)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    ink = QColor("#444444" if QColor(page).lightnessF() > 0.5 else "#cccccc")
+    p.setPen(ink)
+    for name, r in {**things, "(the bar)": Rect(200, 500, 420, 60)}.items():
+        p.drawRect(*r)
+        p.drawText(QRect(*r), Qt.AlignmentFlag.AlignCenter, name)
+    for d in drawn:
+        overlay.paint(p, d, area)
+    p.end()
+    return picture
+
+
 def side_by_side(shots: list, columns: int) -> object:
     from PySide6.QtGui import QPainter, QPixmap
     ratio = shots[0].devicePixelRatio()
@@ -236,6 +269,13 @@ def main() -> None:
             b.hide()
     if sys.argv[2:]:
         side_by_side(bars, 4).save(sys.argv[2])
+    if sys.argv[3:]:
+        win32.reduced_motion = lambda: True  # so that all of it is there at once
+        shots = []
+        for look, page in ((theme.LIGHT, "#ffffff"), (theme.DARK, "#202020"), (YELLOW, "#ffffff"), (YELLOW, "#000000")):
+            theme.current = lambda look=look: look
+            shots.append(drawings(page))
+        side_by_side(shots, 2).save(sys.argv[3])
 
 
 if __name__ == "__main__":

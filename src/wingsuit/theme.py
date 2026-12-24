@@ -61,6 +61,16 @@ SHAPES = {
 }
 
 
+def contrast(a: QColor, b: QColor) -> float:
+    """From 1, the same, to 21, black on white."""
+    def light(color: QColor) -> float:
+        parts = (v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4
+                 for v in (color.redF(), color.greenF(), color.blueF()))
+        return sum(weight * v for weight, v in zip((0.2126, 0.7152, 0.0722), parts, strict=True)) + 0.05
+    x, y = light(a), light(b)
+    return max(x, y) / min(x, y)
+
+
 def windows_contrast() -> Theme:
     """The colours of the contrast theme that the person chose."""
     window, text, chosen, on_chosen = (win32.system_color(i) for i in (5, 8, 13, 14))
