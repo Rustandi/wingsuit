@@ -101,6 +101,9 @@ class Settings(QDialog):
         self.model.lineEdit().setPlaceholderText("Freehand's own default")
         self.effort = self._choice(form, "Thinking", EFFORTS, settings["effort"])
         self._hint(form, "Less thinking answers faster. A new model or effort starts a new conversation.")
+        self.idle_resume = self._check(form, "Go on by itself after I touched the mouse or keyboard",
+                                       settings["idle_resume"])
+        self._hint(form, "Pause and Take over always wait until you press Resume.")
         self.speak = self._check(form, "Read replies aloud", settings["speak"])
         self.recordable = self._check(form, "Show the bar and drawings in screenshots and recordings",
                                       settings["recordable"])
@@ -190,7 +193,7 @@ class Settings(QDialog):
             **scope,
             "shortcut": shortcut, "mode": self.mode.currentData(), "pace": self.pace.currentData(),
             "model": self.model.currentText().strip(), "effort": self.effort.currentData(),
-            "speak": self.speak.isChecked(),
+            "idle_resume": self.idle_resume.isChecked(), "speak": self.speak.isChecked(),
             "recordable": self.recordable.isChecked(), "voice_model": self.voice_model.currentData(),
             "microphone": self.microphone.currentData(), "instructions": self.instructions.toPlainText().strip(),
             "private": [line.strip() for line in self.private.toPlainText().splitlines() if line.strip()],

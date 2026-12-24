@@ -20,6 +20,7 @@ from wingsuit import config, win32
 from wingsuit.capture import Picture
 from wingsuit.engine import Mark, Reply
 from wingsuit.freehand import FreehandError
+from wingsuit.handoff import Handoff
 from wingsuit.lease import IDLE_S, Caller, Leases
 from wingsuit.win32 import Rect
 
@@ -70,7 +71,9 @@ class FakeFreehand:
 
 class FakeEngine:
     def __init__(self, stage, watcher, settings):
-        self.stage, self.settings, self.halt, self.last_front = stage, settings, threading.Event(), 0
+        self.stage, self.settings, self.handoff, self.last_front = stage, settings, Handoff(), 0
+        self.halt = self.handoff.halt
+        self.pause, self.take_over, self.give_back = self.handoff.pause, self.handoff.take, self.handoff.give_back
         self.hands = type("Hands", (), {})()
         self.commands = []
         self.stops, self.resumed, self.told, self.pardoned = 0, 0, 0, 0
@@ -83,11 +86,11 @@ class FakeEngine:
         return Reply("the list", Picture(b"jpeg", (10, 10), Rect(0, 0, 10, 10)) if "--picture" in argv else None)
 
     def stop(self):
-        self.halt.set()
+        self.handoff.stop()
         self.stops += 1
 
     def resume(self, everyone=False):
-        self.halt.clear()
+        self.handoff.allow()
         self.resumed += 1
         self.pardoned += everyone
 
@@ -891,3 +894,142 @@ def test_allow_again_is_for_everyone_and_a_new_message_is_not(app):
     app.stop()
     app.allow()
     assert app.engine.pardoned == 1
+
+
+# ---- pausing and taking over -----------------------------------------------------------------------------------------------
+def working(app):
+    app.send("Fill in the form")
+    until(lambda: app.freehand.sent)
+    app.freehand.says({"type": "user"}, {"type": "model_call"})
+    until(lambda: app.live)
+    app.bar.open(focus=False)
+
+
+@pytest.mark.parametrize(("button", "says"), [("pause_button", "Paused"), ("take_button", "You have control")])
+def test_the_bar_holds_and_resumes(app, button, says):
+    working(app)
+    getattr(app.bar, button).click()
+    assert app.engine.handoff.held
+    assert not app.freehand.interrupted  # its model may go on thinking
+    app.freehand.says({"type": "model_call"}, {"type": "tool_start", "args": {"description": "Click Save"}})
+    app.stage.doing("Clicking Save")
+    app.stage.person(False)
+    rest()
+    assert app.bar.doing.text().startswith(says)
+    assert (app.bar.pause_button.text(), app.bar.stop_button.text()) == ("Resume", "Stop")
+    assert not app.bar.take_button.isVisible()
+    app.bar.pause_button.click()  # the second click of a double click
+    assert app.engine.handoff.held
+    until(app.bar.pause_button.isEnabled)
+    app.bar.pause_button.click()
+    app.resume()  # twice does no harm
+    assert not app.engine.handoff.held
+    assert app.bar.doing.text() == "Going on"
+    assert app.bar.pause_button.text() == "Pause"
+
+
+def test_a_correction_does_not_end_a_pause_and_a_new_task_does(app):
+    working(app)
+    app.pause()
+    app.send("Use the short name")
+    until(lambda: len(app.freehand.sent) == 2)
+    assert app.engine.handoff.held
+    assert app.bar.doing.text().startswith("Paused")
+    app.freehand.says({"type": "idle"})
+    until(lambda: not app.busy)
+    assert app.engine.handoff.held  # the end of the task is not Resume
+    assert app.bar.pause_button.text() == "Resume"
+    assert not app.bar.status.isHidden()
+    assert app.bar.doing.text().startswith("Paused")
+    app.freehand.idle.set()
+    app.send("Something else")
+    assert not app.engine.handoff.held
+    until(lambda: len(app.freehand.sent) == 3)
+
+
+def test_a_message_ends_a_pause_that_only_came_from_the_mouse(app):
+    working(app)
+    app.engine.pause(asked=False)
+    app.stage.held()
+    until(lambda: "you used the mouse" in app.bar.doing.text())
+    app.send("Go on, but use the short name")
+    assert not app.engine.handoff.held
+
+
+def test_resume_after_the_task_has_ended_starts_nothing(app):
+    working(app)
+    app.take_over()
+    app.freehand.says({"type": "idle"})
+    until(lambda: not app.busy)
+    app.resume()
+    rest()
+    assert len(app.freehand.sent) == 1
+    assert "Write what to do next" in app.bar.reply_box.toPlainText()
+    assert not app.bar.status.isVisible()
+
+
+@pytest.mark.parametrize("hold", ["pause", "take_over"])
+def test_a_question_does_not_survive_a_pause(app, hold):
+    thread, answers = asked(app)
+    getattr(app, hold)()
+    finish(thread)
+    assert answers == ["late"]
+    assert not app.bar.question
+
+
+@pytest.mark.parametrize("hold", ["pause", "take_over"])
+def test_stop_ends_a_pause_for_good(app, hold):
+    working(app)
+    getattr(app, hold)()
+    app.stop()
+    assert not app.engine.handoff.held
+    assert app.bar.stop_button.text() == "Allow again"
+    assert not app.bar.pause_button.isVisible()
+    app.resume()
+    app.pause()
+    assert app.engine.halt.is_set()
+    assert not app.engine.handoff.held
+    assert app.bar.doing.text().startswith("Stopped")
+    until(lambda: app.freehand.interrupted == 1)
+
+
+def test_talking_goes_on_while_paused(app):
+    working(app)
+    app.talk()
+    until(lambda: app.ear.on)
+    app.pause()
+    assert app.ear.on
+    app.talk()
+    until(lambda: len(app.freehand.sent) == 2)
+    assert app.engine.handoff.held
+
+
+def test_a_paused_bar_does_not_hide_itself(app):
+    working(app)
+    app.busy = False
+    app.pause()
+    app.leave()
+    assert app.bar.status.isVisible()
+
+
+def test_the_choice_to_go_on_by_itself_is_kept(app):
+    assert app.settings["idle_resume"] is True
+    app.open_settings()
+    app.settings_window.idle_resume.setChecked(False)
+    app.settings_window._save()
+    assert config.load()["idle_resume"] is False
+
+
+def test_a_new_conversation_ends_a_pause(app):
+    working(app)
+    app.pause()
+    app.new()
+    assert not app.engine.handoff.held
+    assert not app.engine.halt.is_set()
+
+
+def test_taking_over_removes_the_drawings(app):
+    app.stage.show(Mark("circle", Rect(10, 10, 50, 20)))
+    until(lambda: app.overlay.drawn)
+    app.take_over()
+    assert not app.overlay.drawn

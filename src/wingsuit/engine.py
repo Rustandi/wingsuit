@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import difflib
 import itertools
 import os
@@ -20,6 +21,7 @@ from wingsuit.apps import Apps, plain
 from wingsuit.capture import Picture
 from wingsuit.config import PACES
 from wingsuit.decide import Decision, Subject, digest, filled_in, identity, same_field, steady
+from wingsuit.handoff import Handoff, State
 from wingsuit.inputs import ENTER, SHIFT, BadKey, Hands, modifiers_down, parse_chord
 from wingsuit.lease import KINDS, Barred, Busy, Caller, Lease, Leases
 from wingsuit.observe import Display, Observation, Outside, Place, Scene, Stale
@@ -30,6 +32,7 @@ from wingsuit.win32 import Rect, Window
 
 RESUME_AFTER_S = 1.2  # how long the person's hands must rest before Wingsuit goes on
 PERSON_LIMIT_S = 90
+HOLD_S = 90  # how long a command waits for Resume, before its model is told to stop waiting
 DOUBLE_CLICK_S = win32.user32.GetDoubleClickTime() / 1000
 ENDING_S = 3  # how long a command may take to notice that it was stopped
 FOCUS_S = 0.4  # how long an app may take to move the keyboard from one field to another
@@ -86,6 +89,37 @@ class News(Refused):
                          "soon as this bash command ends: run nothing more in it.")
 
 
+class Away(Refused):
+    """The person paused or took over. What was done until then is told, so that it is not done twice."""
+    fresh = False  # they have resumed, and the screen may be read again
+
+
+class Handed(Away):
+    reason = "paused"
+
+    def __init__(self, done: str = "", fresh: bool = False) -> None:
+        self.fresh = fresh
+        super().__init__(f"{done} ".lstrip() + (
+            "The person paused Wingsuit here and has now resumed. The rest of this command was not done. Go on from what "
+            "is there now, and do not repeat what was done before." if fresh else
+            "The person has paused Wingsuit, so nothing more was done. Do not try again now: end your turn, and say that "
+            "you can go on once they resume and tell you to."))
+
+
+class TakenAway(Away):
+    reason = "taken_over"
+
+    def __init__(self, done: str = "", waited: bool = False) -> None:
+        super().__init__(f"{done} ".lstrip() + "The person has taken over, so nothing more was done. " + (
+            "They still have control. Do not try again now: end your turn, and say that you can go on once they resume "
+            "and tell you to." if waited else
+            f"What you knew of the screen no longer counts. `look` waits up to {HOLD_S} seconds for them to hand it back."))
+
+
+class Interrupted(Exception):
+    """The person paused while a key or button may be down: that is let go first, and then Resume is waited for."""
+
+
 class TakenOver(Exception):
     """The person moved the mouse or pressed a key just before Wingsuit was going to."""
 
@@ -136,6 +170,7 @@ class Stage(Protocol):
     def say(self, text: str, aloud: bool) -> None: ...
     def doing(self, text: str) -> None: ...
     def person(self, busy: bool) -> None: ...
+    def held(self) -> None: ...  # it paused by itself, because the person used the mouse or keyboard
     def typing(self) -> bool: ...  # the person is writing or saying a message to Wingsuit
     def make_way(self, rect: Rect) -> None: ...
     def ask(self, question: str, detail: str, halted: Callable[[], bool]) -> str: ...  # "yes", "no" or "late"
@@ -155,6 +190,12 @@ class Client:
     told: float = 0.0
     lost: str = ""  # why it must look again before it acts: the screen may have been somebody else's since
     count: int = 0
+
+    def forget(self, why: str) -> None:
+        """Everything but the count. New dictionaries, as a command in another thread may be reading the old ones."""
+        self.numbers, self.controls, self.lines, self.hwnd = {}, {}, {}, 0
+        self.home, self.focus, self.lost = (0, 0), None, why
+        self.seen, self.unseen = None, f"{why} Run `look --picture` for a new one."
 
     def number(self, found: list[Control]) -> None:
         for c in found:
@@ -268,7 +309,8 @@ class Engine:
         self.apps = apps or Apps()
         self.last_front = 0
         self.clients: dict[str, Client] = {}
-        self.halt = threading.Event()
+        self.handoff = Handoff()
+        self.halt = self.handoff.halt
         self.stops = 0  # what began before the latest stop stays stopped, also once the person allows new work
         self._counting = threading.Lock()
         self._run = threading.local()  # for the command in this thread: the count of stops when it came in, its lease
@@ -307,7 +349,7 @@ class Engine:
     # ---- the person comes first --------------------------------------------------------------------------------------
     def stop(self) -> None:
         """Waits for nothing, so any thread may call it, and more than once."""
-        self.halt.set()
+        self.handoff.stop()
         with self._counting:
             self.stops += 1
         self.leases.stop()
@@ -321,9 +363,78 @@ class Engine:
 
     def resume(self, everyone: bool = False) -> None:
         """New work may begin. Not that of a conversation outside the bar that was stopped, unless *everyone* may."""
-        self.halt.clear()
+        self.handoff.allow()
         if everyone:
             self.leases.pardon()
+
+    def pause(self, asked: bool = True) -> None:
+        """Nothing more is pressed until `give_back`. The conversation keeps the screen."""
+        if self.handoff.pause(asked):
+            self.leases.freeze(True)
+
+    def take_over(self) -> None:
+        """The person has control. The conversation loses the screen and what it knew of it."""
+        if self.handoff.take():
+            self.leases.freeze(False)
+            if lease := self.leases.current():
+                self.leases.end(lease, "The person took over.")
+
+    def give_back(self) -> None:
+        """Resume, after a pause or a takeover. Everybody has to look again: the person may have changed anything."""
+        if not self.handoff.held:
+            return
+        why = "The person paused or took over since."
+        for client in list(self.clients.values()):  # first, as a command that waits goes on at once
+            client.forget(why)
+        self.leases.freeze(False)
+        self.handoff.give_back()
+
+    def taken(self) -> bool:
+        return self._run.takeovers != self.handoff.takeovers
+
+    def interrupted(self) -> bool:
+        return self.handoff.state is State.PAUSED or self._run.pauses != self.handoff.pauses
+
+    def hand_back(self, done: str = "", again: bool = False) -> None:
+        """When the person has paused: wait until they resume, and end this command there. *again*: go on with it
+        instead, because it has not begun and only looks. *done*: what the command did already."""
+        if self.taken():
+            raise TakenAway(done)
+        if not self.interrupted():
+            return
+        end = time.monotonic() + HOLD_S
+        while self.handoff.state is State.PAUSED:
+            self.alive(done)
+            if self.unread(self._run.caller.id):
+                raise News(f"{done} ".lstrip())
+            if self._run.caller.trusted or time.monotonic() > end:  # the app itself has no time to wait
+                raise Handed(done)
+            self.handoff.wait(0.1)
+        self.alive(done)
+        if not again:
+            raise Handed(done, fresh=True)
+        self._run.pauses = self.handoff.pauses
+
+    def wait_for_hands(self, command: str, gone: Callable[[], bool]) -> None:
+        """While the person has control. Only a look waits: anything else would act on a screen it has not seen."""
+        if command != "look" or self._run.caller.trusted:
+            raise TakenAway
+        end = time.monotonic() + HOLD_S
+        while self.handoff.state is State.TAKEN:  # a stop ends this too, and is noticed before the look begins
+            if gone():
+                raise Stopped("This command was cancelled.")
+            if time.monotonic() > end:
+                raise TakenAway(waited=True)
+            self.handoff.wait(0.1)
+        self._run.takeovers, self._run.pauses = self.handoff.takeovers, self.handoff.pauses
+
+    def now(self, client: Client) -> str:
+        """What is there after a pause, so that the model need not ask."""
+        with contextlib.suppress(Refused, Unreadable, OSError):
+            w = self.front()
+            if not self.is_private(w):
+                return "\n" + self.report(client, w, self.listing(client, w))
+        return ""
 
     def lose(self, owner: str, why: str) -> None:
         """Forget what that conversation knew of the screen. Its numbers are never given to something else."""
@@ -340,11 +451,13 @@ class Engine:
         return self._turn.locked()
 
     def halted(self) -> bool:
-        return self.stopped() or bool(self.lease_over()) or self._gone()
+        return self.stopped() or self.interrupted() or bool(self.lease_over()) or self._gone()
 
-    def alive(self) -> None:
+    def alive(self, done: str = "") -> None:
         if self.stopped():
-            raise Stopped(STOPPED)
+            raise Stopped(f"{done} {STOPPED}".lstrip())
+        if self.taken():
+            raise TakenAway(done)
         if over := self.lease_over():
             raise Stopped(f"{over} So this was not done.")
         if self._gone():
@@ -353,6 +466,7 @@ class Engine:
     def heed(self) -> None:
         """Between actions, and while waiting. One that is under way is finished: half of it would help nobody."""
         self.alive()
+        self.hand_back()
         if self.unread(self._who):
             raise News
 
@@ -366,6 +480,8 @@ class Engine:
         self.alive()
         self.insist(self.policy.against_acting())
         self.watched()
+        if self.interrupted():
+            raise Interrupted
         if self.watcher.idle_for() < RESUME_AFTER_S:
             raise TakenOver
 
@@ -379,38 +495,64 @@ class Engine:
                 return step()
             except TakenOver:
                 continue
+            except Interrupted:
+                self.hand_back()
+            except (Changed, ReviewAgain):
+                self.heed_hands()  # a pause makes it forget the window too, and is then the reason to tell
+                raise
             except Moved:
                 moved += 1
                 if moved > 2:
                     raise Changed("It keeps moving, so nothing was done. `wait` a moment and try again.") from None
 
     def let_person_finish(self, limit: float) -> None:
+        """Before the first action it only waits for their hands to rest, as they may just have sent the message. After
+        that, using the mouse or keyboard pauses it, unless they chose that it goes on by itself."""
         waited = False
         try:
             while self.watcher.idle_for() < RESUME_AFTER_S or modifiers_down() or self.stage.typing():
                 self.alive()
+                self.hand_back()
+                if self.stage.typing():
+                    self._run.settled = False  # this was meant for Wingsuit, and is no takeover
+                elif self._run.settled and not self.settings.get("idle_resume"):
+                    self.pause(asked=False)
+                    self.stage.held()
+                    self.hand_back()
                 if time.monotonic() > limit:
                     self.leases.end(self._run.lease, "The person has used the mouse and keyboard since.")
                     raise Refused(f"The person has been using the mouse and keyboard for {PERSON_LIMIT_S} seconds, so "
                                   "nothing was done. Ask them whether to go on.")
                 if not waited:
                     waited = self._shared = True
+                    self.handoff.work(State.YIELDING)
                     self.stage.person(True)
                 time.sleep(0.05)
+            self._run.settled = True
         finally:
             if waited:
+                self.handoff.work(State.RUNNING)
                 self.stage.person(False)
 
     def ask(self, question: str, detail: str = "") -> None:
         if self.settings["mode"] == "free":
             return
-        answer = self.stage.ask(question, detail, self.halted)
-        self.alive()
+        self.handoff.work(State.REVIEWING)
+        try:
+            answer = self.stage.ask(question, detail, self.halted)
+        finally:
+            self.handoff.work(State.RUNNING)
+        self.heed_hands()  # a yes from before a pause is not used after it
         if answer == "late":
             raise NoAnswer("The person did not answer, so nothing was done.")
         if answer != "yes":
             raise Declined("The person said no. Do not try it another way; ask them what they want instead.")
         self.watcher.last_input = 0.0  # answering was not taking over
+        self._run.settled = False
+
+    def heed_hands(self) -> None:
+        self.alive()
+        self.hand_back()
 
     def subject(self, client: Client, hwnd: int, action: str, *targets: Control | None) -> Subject:
         w = win32.window(hwnd)
@@ -779,11 +921,16 @@ class Engine:
         caller = who if isinstance(who, Caller) else Caller(who, trusted=True)
         self._run.stops = self.stops  # before it waits for its turn: a stop meanwhile is meant for it too
         self._run.caller, self._run.lease = caller, None
+        self._run.pauses, self._run.takeovers = self.handoff.pauses, self.handoff.takeovers
+        self._run.settled = self._run.looks = False
         lease, locked = None, False
         try:
             args = PARSER.parse_args(argv)
             if args.command == "status":  # anybody may ask, and gets no hold on the screen by it
                 return self.do_status(Client(), args)
+            if self.handoff.state is State.TAKEN:
+                self.wait_for_hands(args.command, gone)
+            self._run.looks = args.command == "look"
             try:
                 lease = self._run.lease = self.leases.enter(caller)
             except Busy as exc:
@@ -797,6 +944,7 @@ class Engine:
                 if not locked:
                     raise InUse("Another command is still running, so nothing was done.")
                 self._who, self._gone, self._shared = caller.id, gone, False
+                self.handoff.work(State.RUNNING, caller.kind)
                 self.hands.pace = PACES[self.settings["pace"]]
             reply = self.one(client, args)
             if reply.picture and not self.policy.pictures(display=reply.display):
@@ -805,10 +953,12 @@ class Engine:
                 reply.text += "\n(The person used the mouse or keyboard meanwhile, so the screen may have changed.)"
             return reply
         except (Refused, BadKey, Unreadable, OSError) as exc:
-            return Reply(str(exc), ok=False, reason=getattr(exc, "reason", ""))
+            now = self.now(client) if isinstance(exc, Handed) and exc.fresh else ""
+            return Reply(f"{exc}{now}", ok=False, reason=getattr(exc, "reason", ""))
         finally:
             if locked:
                 self._gone = lambda: False
+                self.handoff.rest()
                 self.stage.doing("")
                 self._turn.release()
             if lease:
@@ -821,18 +971,19 @@ class Engine:
 
     def one(self, client: Client, args: argparse.Namespace, last: bool = True) -> Reply:
         if args.command not in AT_ONCE:
+            self.hand_back(again=self._run.looks)
             self.heed()
         if args.command not in BLIND:
             self.insist(self.policy.against_seeing())
-        if args.command in DRAWING:
-            return self.drawing(client, args)
         began = time.monotonic()
-        did = getattr(self, f"do_{args.command}")(client, args)
+        did = (self.drawing if args.command in DRAWING else getattr(self, f"do_{args.command}"))(client, args)
+        if args.command not in AT_ONCE:
+            self.hand_back(did.text if isinstance(did, Reply) else did)
         if isinstance(did, Reply):
             return did
-        return self.aftermath(client, did) if last else self.pause(client, did, began)
+        return self.aftermath(client, did) if last else self.between(client, did, began)
 
-    def pause(self, client: Client, did: str, began: float) -> Reply:
+    def between(self, client: Client, did: str, began: float) -> Reply:
         if not self.policy.sees:
             return Reply(did)
         capture.settle(self.front().rect, 0.8)
@@ -973,7 +1124,9 @@ class Engine:
     def do_status(self, client: Client, a: Any) -> Reply:
         mode = {"ask": "asks the person before sending, paying or deleting", "show": "only shows, does not act",
                 "free": "acts without asking"}[self.settings["mode"]]
-        stopped = " The person pressed stop: nothing runs until they allow it again." if self.halt.is_set() else ""
+        stopped = {State.STOPPED: " The person pressed stop: nothing runs until they allow it again.",
+                   State.PAUSED: " The person paused it: nothing is pressed until they resume.",
+                   State.TAKEN: " The person has taken over: nothing runs until they resume."}.get(self.handoff.state, "")
         policy = self.policy
         sees = {"none": "nothing of the screen", "controls": "the controls of the active window, no pictures",
                 "window": "the active window, pictures included", "display": "the whole screen"}[policy.scope]
@@ -1136,6 +1289,9 @@ class Engine:
             w = self.drive(step)
         except News:
             raise News(f"Typed {done} of {len(text)} characters. " if done else "") from None
+        except Away as exc:
+            exc.args = (f"Typed {done} of {len(text)} characters. {exc}",)
+            raise
         field_name = (first.name or first.role) if first else "the active window"
         if a.enter:
             try:
@@ -1220,7 +1376,12 @@ class Engine:
                 self.hands.press(left[0], ready=ready)
                 left.pop(0)
 
-        self.drive(step)
+        try:
+            self.drive(step)
+        except Away as exc:
+            if len(left) < total:
+                exc.args = (f"Pressed {total - len(left)} of {total} keys. {exc}",)
+            raise
 
     def do_key(self, client: Client, a: Any) -> str:
         for chord in a.keys:
@@ -1367,6 +1528,7 @@ class Engine:
     def do_wait(self, client: Client, a: Any) -> str:
         text, limit = a.until or a.gone, 20.0 if a.seconds is None and (a.until or a.gone) else (a.seconds or 1.0)
         self.stage.doing(f"Waiting for {shorten(text, 40)}" if text else "Waiting")
+        self._run.settled = False  # the person may well do something meanwhile
         end = time.monotonic() + min(limit, 110)
         while time.monotonic() < end:
             self.heed()
@@ -1392,8 +1554,9 @@ class Engine:
                 reply = self.one(client, args, last=i == len(lines) - 1)
             except (Refused, BadKey, Unreadable, OSError) as exc:
                 left = f" The {len(lines) - i - 1} after it were not run." if i < len(lines) - 1 else ""
-                done.append(f"Step {i + 1} failed ({line}): {exc}{left}")
-                if not isinstance(exc, Stopped) and self.policy.sees:
+                what = "was interrupted" if isinstance(exc, Away) else "failed"
+                done.append(f"Step {i + 1} {what} ({line}): {exc}{left}")
+                if not isinstance(exc, Stopped) and self.policy.sees and getattr(exc, "fresh", True):
                     w = self.front()
                     if not self.is_private(w):
                         done.append(self.report(client, w, self.listing(client, w)))
@@ -1431,6 +1594,7 @@ class Engine:
                                  control=spot.control, **self.anchor(spot.hwnd), **style))
             if not a.wait:
                 return Reply(f'Drawn at "{spot.label}".')
+            self._run.settled = False  # it asks for their click
             if self.clicked(spot, rect, min(a.wait, 110)):
                 self.stage.clear()
                 return self.aftermath(client, f'The person clicked "{spot.label}".')

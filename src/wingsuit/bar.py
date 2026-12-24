@@ -167,6 +167,9 @@ class Bar(QWidget):
     sent = Signal(str)
     stopped = Signal()
     allowed = Signal()
+    paused = Signal()
+    took = Signal()  # the person wants control
+    resumed = Signal()
     talk = Signal()  # the microphone button: start, or stop and send
     mode_chosen = Signal(str)
     scope_chosen = Signal(str)
@@ -188,6 +191,7 @@ class Bar(QWidget):
         self._spot: QPoint | None = None  # middle of the bottom edge, once the person has moved the bar
         self._placing = False
         self._halted = False
+        self._held = False
         self._build()
         self.retheme()
         QGuiApplication.styleHints().colorSchemeChanged.connect(lambda _: self.retheme())
@@ -213,7 +217,13 @@ class Bar(QWidget):
         self.stop_button = QPushButton("Stop", objectName="quiet")
         self.stop_button.setToolTip("Stop (Esc twice, anywhere)")
         self.stop_button.clicked.connect(lambda: (self.allowed if self._halted else self.stopped).emit())
-        for part, stretch in ((self.spinner, 0), (self.doing, 1), (self.stop_button, 0)):
+        self.pause_button = QPushButton("Pause", objectName="quiet")
+        self.pause_button.clicked.connect(lambda: (self.resumed if self._held else self.paused).emit())
+        self.take_button = QPushButton("Take over", objectName="quiet")
+        self.take_button.setToolTip("You have control, and it looks again when you resume")
+        self.take_button.clicked.connect(self.took)
+        for part, stretch in ((self.spinner, 0), (self.doing, 1), (self.pause_button, 0), (self.take_button, 0),
+                              (self.stop_button, 0)):
             row.addWidget(part, stretch)
 
         self.card = QFrame(objectName="card")
@@ -310,7 +320,7 @@ class Bar(QWidget):
         path = QPainterPath()
         path.addRoundedRect(body.adjusted(0.5, 0.5, -0.5, -0.5), 18, 18)
         p.fillPath(path, QColor(t.back))
-        working = self.status.isVisible() and not self._halted
+        working = self.status.isVisible() and not (self._halted or self._held)
         p.setPen(QPen(theme.spectrum(body.left(), body.bottom(), body.right(), body.top()), 1.6) if working
                  else QPen(QColor(t.hair), 1))
         p.setBrush(Qt.BrushStyle.NoBrush)
@@ -445,8 +455,31 @@ class Bar(QWidget):
         self.reply_box.setVisible(bool(text.strip()))
         self.fit()
 
+    def _hold(self, held: bool, buttons: bool = True) -> None:
+        """Pause and Resume are one button, so a double click must not press both."""
+        if held != self._held:
+            self.pause_button.setEnabled(False)
+            QTimer.singleShot(400, lambda: self.pause_button.setEnabled(True))
+        self._held = held
+        self.pause_button.setText("Resume" if held else "Pause")
+        self.pause_button.setToolTip("Let it use the mouse and keyboard again" if held else
+                                     "Nothing is clicked or typed until you resume")
+        self.pause_button.setVisible(buttons)
+        self.take_button.setVisible(buttons and not held)
+
+    def held(self, text: str) -> None:
+        """Paused, or the person has control."""
+        self._halted = False
+        self._hold(True)
+        self.doing.setText(text)
+        self.stop_button.setText("Stop")
+        self.spinner.hide()
+        self.status.show()
+        self.fit()
+
     def working(self, text: str) -> None:
         self._halted = False
+        self._hold(False)
         self.doing.setText(text)
         self.stop_button.setText("Stop")
         self.spinner.show()
@@ -456,6 +489,7 @@ class Bar(QWidget):
 
     def halted(self, text: str) -> None:
         self._halted = True
+        self._hold(False, buttons=False)
         self.doing.setText(text)
         self.stop_button.setText("Allow again")
         self.spinner.hide()
@@ -464,6 +498,7 @@ class Bar(QWidget):
 
     def rest(self) -> None:
         self._halted = False
+        self._hold(False)
         self.status.hide()
         self.fit()
 

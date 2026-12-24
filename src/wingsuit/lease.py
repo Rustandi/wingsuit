@@ -67,6 +67,7 @@ class Leases:
         self._lock = threading.Lock()
         self._lease: Lease | None = None
         self._barred: dict[str, float] = {}  # who was stopped, and when they last tried
+        self._frozen = False  # the person paused: that takes as long as they like
 
     def enter(self, caller: Caller) -> Lease:
         """For one command; `leave` follows. Raises at once when it cannot be."""
@@ -110,9 +111,16 @@ class Leases:
             if self._lease is lease:
                 self._end(why)
 
+    def freeze(self, frozen: bool) -> None:
+        with self._lock:
+            if self._frozen and not frozen and self._lease:
+                self._lease.used = self.clock()
+            self._frozen = frozen
+
     def stop(self) -> None:
         """Also for a conversation that Wingsuit cannot interrupt: that one goes on, but not on the screen."""
         with self._lock:
+            self._frozen = False
             if lease := self._lease:
                 self._end("The person pressed stop.")
                 if lease.kind != "bar":  # the app itself knows when the turn of that one has ended
@@ -129,7 +137,7 @@ class Leases:
     def _current(self) -> Lease | None:
         lease = self._lease
         if lease and not lease.running:
-            if self.clock() - lease.used > IDLE_S:
+            if self.clock() - lease.used > IDLE_S and not self._frozen:
                 self._end(f"You did not use the screen for {IDLE_S} seconds.")
             elif lease.lineage and not self.alive(lease.lineage[-1]):
                 self._end("The program you ran in before has ended.")

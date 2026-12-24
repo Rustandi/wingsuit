@@ -46,7 +46,7 @@ class Live:
         self.begin(folder)
         self.stage = FakeStage()
         self.watcher = Watcher(lambda: self.engine.stop())
-        self.engine = Engine(self.stage, self.watcher, {**DEFAULTS, "scope": "display"})
+        self.engine = Engine(self.stage, self.watcher, {**DEFAULTS, "scope": "display", "idle_resume": True})
         self.watcher.start()
         assert self.watcher.ready.wait(3)
         assert not self.watcher.problem

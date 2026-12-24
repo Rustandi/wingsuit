@@ -28,7 +28,9 @@ To update, run `wingsuit quit`, `uv tool upgrade wingsuit` and `wingsuit setup`.
 | "Where do I …?" | it points, and waits for your click |
 | "Do …" | it does it for you |
 | Write or talk while it works | it finishes the action it is at, then follows the new message |
-| Use the mouse or keyboard | it waits, and goes on when you pause |
+| Use the mouse or keyboard | it waits, and goes on about a second after you stop. In Settings you can make it wait for **Resume** instead |
+| **Pause** | nothing is clicked or typed until you press **Resume**, however long that takes. The task keeps its place |
+| **Take over** | the same, but the task gives up the screen, and other conversations can use it after you resume |
 | **Esc** twice, or **Stop** | nothing more happens until you write or talk again, or press **Allow again**. What you were saying is forgotten |
 
 The bar also says how much it may do. **Ask first** asks before it sends, pays or deletes. **Only show me** never clicks.
@@ -55,6 +57,12 @@ a house". The bar then appears, so that you see what happens and can stop it.
 One conversation at a time uses the screen. The first one to run a command keeps it until its work in the bar is done, or
 until 2 minutes after its last command. Others are told that the screen is busy; nothing of theirs waits to be done later.
 Whoever gets the screen after somebody else, or after a stop, has to look again before acting.
+
+**Pause** and **Take over** hold only Wingsuit's hands and eyes. The model may go on thinking, and Freehand's shell may go on
+working. After **Resume** the command that was interrupted is not finished: the model is told what was done until then and
+what is on the screen now, and goes on from there. A question that was open is asked again. After about 90 seconds the
+model is told to stop waiting, so its task may end while you have control; then write what to do next. A correction that
+you write during a pause reaches the model, and the pause goes on.
 
 **Stop** ends this for every conversation, but it can only interrupt the one in the bar. Another one goes on in its own
 window: its model may think and its shell may run other commands, only Wingsuit does nothing for it. It can come back once
@@ -115,6 +123,8 @@ As of 23 December 2026, from OpenAI's documentation and the source code of
   second shell inside a conversation can be refused for that; run `wingsuit` directly. Commands without a Freehand session
   count as one conversation when they come from the same terminal or app. This keeps conversations apart, and does not
   protect you from a program that means harm.
+- It uses the same mouse pointer and keyboard as you, so you take turns. While you work without a break it waits, and after
+  90 seconds it gives up. When you go to another app or field, it stops instead of clicking or typing there.
 - Stop cannot take back a click or key that Windows already has, or what an app does because of it.
 - In a program that does not tell Windows about its controls, such as a game, it can only go by the picture.
 - It has been tried on one PC, with Windows 11 and one screen at 100 %.
