@@ -25,7 +25,7 @@ To update, run `wingsuit quit`, `uv tool upgrade wingsuit` and `wingsuit setup`.
 |---|---|
 | Tap **Ctrl+Alt+Space** | opens or hides the bar. When another program has that shortcut, Wingsuit takes Ctrl+Alt+W. The bar says which. |
 | Hold it and talk | it listens. Let go to send. |
-| "Where do I …?" | it points, and waits for your click |
+| "Where do I …?" | it points, and waits for your click on that very thing. The drawing hides while something else is in front of it, and goes when the thing goes |
 | "Do …" | it does it for you |
 | Write or talk while it works | it finishes the action it is at, then follows the new message |
 | Use the mouse or keyboard | it waits, and goes on about a second after you stop. In Settings you can make it wait for **Resume** instead |
@@ -176,8 +176,9 @@ The tests in `tests/test_live.py` are skipped there, with the reason "uses the r
 any other skip or failure is not.
 
 Colours are in `wingsuit.theme` and buttons in `wingsuit.controls`. To see all of them, light, dark and with a contrast theme,
-run `uv run python tests/gallery.py controls.png bars.png`; it paints [these](docs/design/controls.png)
-[pictures](docs/design/bars.png) and opens no window.
+run `uv run python tests/gallery.py controls.png bars.png drawings.png`; it paints [the
+controls](docs/design/controls.png), [the bar](docs/design/bars.png) and [the drawings](docs/design/drawings.png), and opens no
+window.
 
 To use your changes in the installed command, run `wingsuit quit` and then `uv tool install --reinstall ".[voice]"`.
 

@@ -194,7 +194,7 @@ class FakeHands:
 
 class FakeWatcher:
     def __init__(self) -> None:
-        self.last_input, self.last_click = 0.0, (0.0, 0, 0)
+        self.last_input, self.last_click = 0.0, (0.0, 0, 0, 0)
         self.problem = ""
 
     def touch(self) -> None:

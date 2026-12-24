@@ -85,7 +85,7 @@ class Watcher(threading.Thread):
         self.hotkeys = list(hotkeys)  # the first one no other program holds is used
         self.hotkey = ""
         self.last_input = 0.0  # when the person last pressed a key, clicked, or clearly moved the mouse
-        self.last_click = (0.0, 0, 0)
+        self.last_click = (0.0, 0, 0, 0)  # when, where, and in which window
         self.ready = threading.Event()
         self.problem = "it has not started"  # why the person cannot be noticed, or "" while they can
         self._hwnd = 0
@@ -167,7 +167,8 @@ class Watcher(threading.Thread):
         if m.usButtonFlags:
             self.last_input = now
             if m.usButtonFlags & 0x0001:
-                self.last_click = (now, *win32.cursor())
+                at = win32.cursor()
+                self.last_click = (now, *at, win32.under(*at))
         if now - self._moved_since > 0.25:
             self._moved, self._moved_since = 0, now
         # A pen, a touch screen or a remote session reports positions instead of distances; any report is a move.
