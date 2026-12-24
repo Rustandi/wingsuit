@@ -43,6 +43,13 @@ class INPUT(C.Structure):
     _fields_ = [("type", W.DWORD), ("event", _Event)]
 
 
+class PROCESSENTRY32W(C.Structure):
+    _fields_ = [("dwSize", W.DWORD), ("cntUsage", W.DWORD), ("th32ProcessID", W.DWORD),
+                ("th32DefaultHeapID", C.c_size_t), ("th32ModuleID", W.DWORD), ("cntThreads", W.DWORD),
+                ("th32ParentProcessID", W.DWORD), ("pcPriClassBase", W.LONG), ("dwFlags", W.DWORD),
+                ("szExeFile", W.WCHAR * 260)]
+
+
 class MONITORINFOEXW(C.Structure):
     _fields_ = [("cbSize", W.DWORD), ("rcMonitor", W.RECT), ("rcWork", W.RECT), ("dwFlags", W.DWORD),
                 ("szDevice", W.WCHAR * 32)]
@@ -84,6 +91,12 @@ for _name, _result, *_args in (
     ("SetProcessDpiAwarenessContext", W.BOOL, C.c_void_p),
 ):
     declare(user32, _name, _result, *_args)
+declare(kernel32, "CreateToolhelp32Snapshot", W.HANDLE, W.DWORD, W.DWORD)
+declare(kernel32, "Process32FirstW", W.BOOL, W.HANDLE, C.POINTER(PROCESSENTRY32W))
+declare(kernel32, "Process32NextW", W.BOOL, W.HANDLE, C.POINTER(PROCESSENTRY32W))
+declare(kernel32, "GetProcessTimes", W.BOOL, W.HANDLE, *[C.POINTER(W.FILETIME)] * 4)
+declare(kernel32, "GetExitCodeProcess", W.BOOL, W.HANDLE, C.POINTER(W.DWORD))
+declare(kernel32, "GetNamedPipeClientProcessId", W.BOOL, W.HANDLE, C.POINTER(W.ULONG))
 declare(kernel32, "OpenProcess", W.HANDLE, W.DWORD, W.BOOL, W.DWORD)
 declare(kernel32, "CloseHandle", W.BOOL, W.HANDLE)
 declare(kernel32, "QueryFullProcessImageNameW", W.BOOL, W.HANDLE, W.DWORD, W.LPWSTR, C.POINTER(W.DWORD))
@@ -161,6 +174,45 @@ def pid_of(hwnd: int) -> int:
     pid = W.DWORD()
     user32.GetWindowThreadProcessId(hwnd, C.byref(pid))
     return pid.value
+
+
+def processes() -> dict[int, tuple[int, str]]:
+    """Every process: what started it, and the name of its program."""
+    found: dict[int, tuple[int, str]] = {}
+    snapshot = kernel32.CreateToolhelp32Snapshot(0x2, 0)
+    if snapshot in (None, C.c_void_p(-1).value):
+        return found
+    try:
+        entry = PROCESSENTRY32W(dwSize=C.sizeof(PROCESSENTRY32W))
+        more = kernel32.Process32FirstW(snapshot, C.byref(entry))
+        while more:
+            found[entry.th32ProcessID] = (entry.th32ParentProcessID, entry.szExeFile)
+            more = kernel32.Process32NextW(snapshot, C.byref(entry))
+    finally:
+        kernel32.CloseHandle(snapshot)
+    return found
+
+
+def born(pid: int) -> int:
+    """When that process began, or 0 when it has ended or belongs to somebody else."""
+    handle = kernel32.OpenProcess(0x1000, False, pid)
+    if not handle:
+        return 0
+    try:
+        code, times = W.DWORD(), [W.FILETIME() for _ in range(4)]
+        if not kernel32.GetExitCodeProcess(handle, C.byref(code)) or code.value != 259:  # 259: it still runs
+            return 0
+        if not kernel32.GetProcessTimes(handle, *map(C.byref, times)):
+            return 0
+        return times[0].dwHighDateTime << 32 | times[0].dwLowDateTime
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def pipe_client(pipe: int) -> int:
+    """The process at the other end of a pipe, or 0. Windows knows it; nothing that the other end sends does count."""
+    pid = W.ULONG()
+    return pid.value if kernel32.GetNamedPipeClientProcessId(pipe, C.byref(pid)) else 0
 
 
 def exe_of(pid: int) -> str:

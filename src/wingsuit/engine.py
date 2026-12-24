@@ -15,12 +15,13 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path, PureWindowsPath
 from typing import Any, Protocol
 
-from wingsuit import capture, safety, win32
+from wingsuit import callers, capture, safety, win32
 from wingsuit.apps import Apps, plain
 from wingsuit.capture import Picture
 from wingsuit.config import PACES
 from wingsuit.decide import Decision, Subject, digest, filled_in, identity, same_field, steady
 from wingsuit.inputs import ENTER, SHIFT, BadKey, Hands, modifiers_down, parse_chord
+from wingsuit.lease import KINDS, Barred, Busy, Caller, Lease, Leases
 from wingsuit.observe import Display, Observation, Outside, Place, Scene, Stale
 from wingsuit.policy import BLIND, Policy
 from wingsuit.safety import SPACE
@@ -30,9 +31,11 @@ from wingsuit.win32 import Rect, Window
 RESUME_AFTER_S = 1.2  # how long the person's hands must rest before Wingsuit goes on
 PERSON_LIMIT_S = 90
 DOUBLE_CLICK_S = win32.user32.GetDoubleClickTime() / 1000
+ENDING_S = 3  # how long a command may take to notice that it was stopped
 FOCUS_S = 0.4  # how long an app may take to move the keyboard from one field to another
 KEY_LANDS_S = 0.15  # how long a key may take to move the keyboard, before one that would press a button
 LINES = 150
+CLIENTS = 32  # of so many conversations it remembers something
 POINT = re.compile(r"(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)")
 STOPPED = "The person pressed stop. Do nothing more on the screen until they ask you to."
 NO_PICTURE = "X,Y targets are pixels in the latest picture, and there is none yet: run `look --picture`."
@@ -68,7 +71,11 @@ class NoAnswer(Refused):
 
 
 class Stopped(Refused):
-    pass
+    reason = "stopped"
+
+
+class InUse(Refused):
+    reason = "busy"
 
 
 class News(Refused):
@@ -146,6 +153,7 @@ class Client:
     home: tuple[int, int] = (0, 0)  # the app window, and its process, that was in front when it was last told
     focus: Control | None = None  # what had the keyboard then
     told: float = 0.0
+    lost: str = ""  # why it must look again before it acts: the screen may have been somebody else's since
     count: int = 0
 
     def number(self, found: list[Control]) -> None:
@@ -263,7 +271,8 @@ class Engine:
         self.halt = threading.Event()
         self.stops = 0  # what began before the latest stop stays stopped, also once the person allows new work
         self._counting = threading.Lock()
-        self._run = threading.local()  # for the command in this thread: the count of stops when it came in
+        self._run = threading.local()  # for the command in this thread: the count of stops when it came in, its lease
+        self.leases = Leases(callers.alive, self.lose)
         self._turn = threading.Lock()
         self.unread: Callable[[str], bool] = lambda client_id: False  # is there News for this conversation?
         self._who = ""  # the conversation whose command runs
@@ -301,6 +310,7 @@ class Engine:
         self.halt.set()
         with self._counting:
             self.stops += 1
+        self.leases.stop()
 
     def began(self) -> int:
         """The count of stops when the command in this thread came in."""
@@ -309,18 +319,34 @@ class Engine:
     def stopped(self) -> bool:
         return self.halt.is_set() or self.began() != self.stops
 
-    def resume(self) -> None:
+    def resume(self, everyone: bool = False) -> None:
+        """New work may begin. Not that of a conversation outside the bar that was stopped, unless *everyone* may."""
         self.halt.clear()
+        if everyone:
+            self.leases.pardon()
+
+    def lose(self, owner: str, why: str) -> None:
+        """Forget what that conversation knew of the screen. Its numbers are never given to something else."""
+        if old := self.clients.pop(owner, None):
+            self.clients[owner] = Client(count=old.count, lost=why, unseen=f"{why} Run `look --picture` for a new one.")
+        while len(self.clients) > CLIENTS:
+            del self.clients[next(iter(self.clients))]
+
+    def lease_over(self) -> str:
+        lease: Lease | None = getattr(self._run, "lease", None)
+        return lease.over if lease else ""
 
     def running(self) -> bool:
         return self._turn.locked()
 
     def halted(self) -> bool:
-        return self.stopped() or self._gone()
+        return self.stopped() or bool(self.lease_over()) or self._gone()
 
     def alive(self) -> None:
         if self.stopped():
             raise Stopped(STOPPED)
+        if over := self.lease_over():
+            raise Stopped(f"{over} So this was not done.")
         if self._gone():
             raise Stopped("This command was cancelled.")
 
@@ -364,6 +390,7 @@ class Engine:
             while self.watcher.idle_for() < RESUME_AFTER_S or modifiers_down() or self.stage.typing():
                 self.alive()
                 if time.monotonic() > limit:
+                    self.leases.end(self._run.lease, "The person has used the mouse and keyboard since.")
                     raise Refused(f"The person has been using the mouse and keyboard for {PERSON_LIMIT_S} seconds, so "
                                   "nothing was done. Ask them whether to go on.")
                 if not waited:
@@ -411,7 +438,7 @@ class Engine:
 
     def tell(self, client: Client, w: Window) -> None:
         """This conversation learns that *w* is in front: commands without a number or a point go there."""
-        client.home, client.focus, client.told = self.home(w), None, time.monotonic()
+        client.home, client.focus, client.told, client.lost = self.home(w), None, time.monotonic(), ""
         if win32.same_app(win32.foreground(), w.hwnd) and (focus := self.reader.focused()):
             client.focus = replace(focus, value="")
 
@@ -419,6 +446,8 @@ class Engine:
         """A name, or no target at all, means the window it was told about, and not one the person went to since."""
         if target and (POINT.fullmatch(target.strip()) or target.strip().isdigit()):
             return
+        if client.lost:
+            raise Changed(f"{client.lost} The screen may have changed, so nothing was done. `look` first.")
         w = self.front()
         self.refuse_private(w)
         if client.home == (0, 0):
@@ -631,6 +660,8 @@ class Engine:
 
     def numbered(self, client: Client, n: int) -> Control:
         known = client.controls.get(n)
+        if known is None and client.lost:
+            raise Changed(f"{client.lost} The numbers from before no longer count. `look` gives the current ones.")
         if known is None:
             raise Refused(f"There is no {n} in your lists. `look` gives the current numbers.")
         self.insist(self.policy.against_seeing())
@@ -743,17 +774,29 @@ class Engine:
             raise Changed(f'Something else is in front of "{spot.label}" now, so nothing was done. `look` first.')
 
     # ---- running ----------------------------------------------------------------------------------------------------
-    def run(self, argv: list[str], client_id: str = "", gone: Callable[[], bool] = lambda: False) -> Reply:
+    def run(self, argv: list[str], who: Caller | str = "", gone: Callable[[], bool] = lambda: False) -> Reply:
+        """*who*: only a name when the app itself runs the command for that conversation."""
+        caller = who if isinstance(who, Caller) else Caller(who, trusted=True)
         self._run.stops = self.stops  # before it waits for its turn: a stop meanwhile is meant for it too
-        client = self.clients.setdefault(client_id, Client())
-        locked = False
+        self._run.caller, self._run.lease = caller, None
+        lease, locked = None, False
         try:
             args = PARSER.parse_args(argv)
+            if args.command == "status":  # anybody may ask, and gets no hold on the screen by it
+                return self.do_status(Client(), args)
+            try:
+                lease = self._run.lease = self.leases.enter(caller)
+            except Busy as exc:
+                raise InUse(str(exc)) from None
+            except Barred as exc:
+                raise Stopped(str(exc)) from None
+            client = self.clients.setdefault(caller.id, Client())
             if args.command not in AT_ONCE:
-                locked = self._turn.acquire(timeout=PERSON_LIMIT_S + 30)
+                # Its own commands wait for each other. What an owner before it left behind only has to end.
+                locked = self._turn.acquire(timeout=PERSON_LIMIT_S + 30 if lease.running > 1 else ENDING_S)
                 if not locked:
-                    raise Refused("Another command is still running.")
-                self._who, self._gone, self._shared = client_id, gone, False
+                    raise InUse("Another command is still running, so nothing was done.")
+                self._who, self._gone, self._shared = caller.id, gone, False
                 self.hands.pace = PACES[self.settings["pace"]]
             reply = self.one(client, args)
             if reply.picture and not self.policy.pictures(display=reply.display):
@@ -768,6 +811,13 @@ class Engine:
                 self._gone = lambda: False
                 self.stage.doing("")
                 self._turn.release()
+            if lease:
+                if self.stopped():  # it came in too late, and must not keep the screen from what the person asks next
+                    self.leases.end(lease, "The person pressed stop.")
+                elif gone() and lease.running == 1:
+                    self.leases.end(lease, "Your last command was cancelled.")
+                self.leases.leave(lease)
+                self._run.lease = None
 
     def one(self, client: Client, args: argparse.Namespace, last: bool = True) -> Reply:
         if args.command not in AT_ONCE:
@@ -875,9 +925,6 @@ class Engine:
         marks = [(c.n, c.rect) for c in found if c.active] if a.marks else ()
         picture = self.shoot(hwnd, area, marks)
         now, after = time.monotonic(), self.scene(hwnd)
-        for other in list(self.clients.values()):
-            if other.seen and other.seen.expired(now):
-                self.forget(other, "The picture is too old.")
         main = scene.of(hwnd)
         steady = set(scene.places) <= set(after.places) and scene.displays == after.displays
         if steady and (not hwnd or a.zoom or (main and main.rect == w.rect)):
@@ -930,8 +977,15 @@ class Engine:
         policy = self.policy
         sees = {"none": "nothing of the screen", "controls": "the controls of the active window, no pictures",
                 "window": "the active window, pictures included", "display": "the whole screen"}[policy.scope]
+        lease = self.leases.current()
+        if lease is None:
+            use = " Nobody uses the screen now."
+        elif lease.is_of(self._run.caller):
+            use = " You use the screen now."
+        else:  # what they do there is not for this conversation
+            return Reply(f"Wingsuit {mode}. The screen is busy: {KINDS[lease.kind]} uses it.{stopped}")
         front = f' Active window: "{self.called(self.front())}".' if policy.sees else ""
-        return Reply(f"Wingsuit {mode}. It may see {sees}.{front}{stopped}")
+        return Reply(f"Wingsuit {mode}. It may see {sees}.{front}{use}{stopped}")
 
     # ---- do ---------------------------------------------------------------------------------------------------------
     def check_label(self, client: Client, spot: Spot, why: str, action: str) -> Decision | None:

@@ -23,7 +23,7 @@ from PySide6.QtCore import QObject, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
-from wingsuit import cli, config, link, theme, win32
+from wingsuit import callers, cli, config, link, theme, win32
 from wingsuit.bar import Bar, Question
 from wingsuit.config import SHORTCUTS
 from wingsuit.engine import STOPPED, Engine, Mark, Reply
@@ -243,7 +243,8 @@ class App(QObject):
         if session != self.freehand.session or not session:
             self.last_visit = time.monotonic()
             self.visited.emit()
-        reply = self.engine.run([str(a) for a in request["argv"]], session, gone)
+        caller = callers.identify(session, int(request.get("process") or 0), bar=session == self.freehand.session)
+        reply = self.engine.run([str(a) for a in request["argv"]], caller, gone)
         answer: dict[str, Any] = {"ok": reply.ok, "text": reply.text}
         if reply.reason:
             answer["reason"] = reply.reason
@@ -439,6 +440,7 @@ class App(QObject):
                 self.unread.pop(0)
         if not (self.busy and self.live):
             return
+        self.engine.leases.renew(freehand.session)  # it may think or run other things for long
         match event["type"]:
             case "hello" if over:
                 self.finished()  # it ended while the connection was down
@@ -462,6 +464,7 @@ class App(QObject):
     def finished(self) -> None:
         self.busy = self.live = False
         self.unread.clear()
+        self.engine.leases.release(self.freehand.session, "Your last task has ended.")
         self.bar.rest()
         self.bar.open(focus=False)
         if self.settings["speak"]:
@@ -516,7 +519,7 @@ class App(QObject):
     def allow(self) -> None:
         if self.freehand.idle.is_set():  # else what was stopped would go on
             self.turn = self.engine.stops
-        self.engine.resume()
+        self.engine.resume(everyone=True)
         self.bar.rest()
 
     # ---- voice ----------------------------------------------------------------------------------------------------------

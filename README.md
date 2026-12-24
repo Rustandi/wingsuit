@@ -52,6 +52,14 @@ Model, effort, mouse speed, voice and your own instructions are in Settings.
 After `wingsuit setup` you can also ask in any Freehand conversation, in the terminal or its window: "open Paint and draw
 a house". The bar then appears, so that you see what happens and can stop it.
 
+One conversation at a time uses the screen. The first one to run a command keeps it until its work in the bar is done, or
+until 2 minutes after its last command. Others are told that the screen is busy; nothing of theirs waits to be done later.
+Whoever gets the screen after somebody else, or after a stop, has to look again before acting.
+
+**Stop** ends this for every conversation, but it can only interrupt the one in the bar. Another one goes on in its own
+window: its model may think and its shell may run other commands, only Wingsuit does nothing for it. It can come back once
+you press **Allow again**, or after it has run no Wingsuit command for a minute. To end its work, stop it where you began it.
+
 ## Compared with Skydive and Freefall
 
 As of 23 December 2026, from OpenAI's documentation and the source code of
@@ -103,6 +111,10 @@ As of 23 December 2026, from OpenAI's documentation and the source code of
   such as text on a canvas, can change unnoticed.
 - Just before each click, key and few letters it looks again whether the right window and field are there. Between that
   look and the press there is still a very short moment.
+- Which conversation a command belongs to is checked by the programs that started it. A command from a script or from a
+  second shell inside a conversation can be refused for that; run `wingsuit` directly. Commands without a Freehand session
+  count as one conversation when they come from the same terminal or app. This keeps conversations apart, and does not
+  protect you from a program that means harm.
 - Stop cannot take back a click or key that Windows already has, or what an app does because of it.
 - In a program that does not tell Windows about its controls, such as a game, it can only go by the picture.
 - It has been tried on one PC, with Windows 11 and one screen at 100 %.

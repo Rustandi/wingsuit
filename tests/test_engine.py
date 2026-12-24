@@ -64,6 +64,7 @@ def test_an_action_answers_with_only_what_changed(rig, desk, form):
 
 def test_each_conversation_has_its_own_numbers(rig, desk, form):
     rig("look")
+    rig.free()
     assert "There is no 3 in your lists" in rig("click", "3", who="b").text
 
 
@@ -215,18 +216,18 @@ def test_a_zoom_of_a_zoom_still_points_at_the_same_thing(rig, desk, form):
 
 def test_a_picture_belongs_to_one_conversation(rig, desk, form):
     rig("look", "--picture", who="a")
+    seen = rig.engine.clients["a"].seen
+    rig.free()
     assert "there is none yet" in rig("click", "10,10", who="b").text
-    rig.engine.clients["b"].seen = rig.engine.clients["a"].seen
+    rig.engine.clients["b"].seen = seen
     assert "another conversation" in rig("click", "10,10", who="b").text
     assert not desk.log
 
 
 def test_after_scrolling_the_old_picture_is_not_used(rig, desk, form):
-    rig("look", "--picture", who="b")
     rig("look", "--picture")
     assert rig("scroll", "down", "--at", "300,200").ok
-    for who in "ab":
-        assert "scrolled" in rig("click", "300,200", who=who).text
+    assert "scrolled" in rig("click", "300,200").text
     assert not desk.did("click")
     rig("look", "--picture")
     assert rig("click", "300,200").ok
@@ -245,8 +246,6 @@ def test_an_old_picture_is_forgotten(rig, desk, form, monkeypatch):
     rig("look", "--picture", who="a")
     monkeypatch.setattr(observe, "KEEP_S", -1)
     assert "minutes old" in rig("click", "10,10", who="a").text
-    rig("look", "--picture", who="a")
-    rig("look", "--picture", who="b")
     assert rig.engine.clients["a"].seen is None
     assert not desk.log
 
@@ -514,6 +513,9 @@ def test_after_stop_nothing_runs_until_it_is_allowed_again(rig, desk, form):
     assert "pressed stop" in rig("look").text
     assert not desk.log
     rig.engine.resume()
+    assert "`look` first" in rig("click", "Save").text  # the person may have changed things since
+    assert not desk.log
+    assert rig("look").ok
     assert rig("click", "Save").ok
 
 
@@ -532,6 +534,8 @@ def test_a_stopped_command_does_not_go_on_when_new_work_is_allowed(rig, desk, fo
     assert len(replies) == 2
     assert all("pressed stop" in reply.text for reply in replies)
     assert not desk.log
+    assert "`look` first" in rig("click", "Save").text  # the person may have changed things since
+    rig("look")
     assert rig("click", "Save").ok
 
 
@@ -590,6 +594,7 @@ def test_a_new_message_comes_before_the_commands_that_are_left(rig, desk, form):
         assert not reply.ok
         assert "The person has just written to you" in reply.text
     assert not desk.log
+    rig.free()
     assert rig("click", "Save", who="b").ok  # it was not written to this conversation
 
 

@@ -11,6 +11,7 @@ from multiprocessing import AuthenticationError
 from multiprocessing.connection import Client, Listener
 from typing import Any
 
+from wingsuit import win32
 from wingsuit.config import home
 
 LIMIT = 32 * 1024 * 1024
@@ -38,7 +39,8 @@ def call(request: dict[str, Any]) -> dict[str, Any]:
 
 
 class Server:
-    """*answer* gets a request, and a function that tells whether the command that sent it has been stopped."""
+    """*answer* gets a request, and a function that tells whether the command that sent it has been stopped. In the
+    request, "process" is who sent it: that comes from Windows, whatever the request itself said."""
 
     def __init__(self, answer: Answer) -> None:
         self.answer = answer
@@ -65,6 +67,7 @@ class Server:
             try:
                 request = json.loads(conn.recv_bytes(LIMIT))
                 try:
+                    request["process"] = win32.pipe_client(conn.fileno())
                     reply = self.answer(request, gone)
                 except Exception as exc:  # noqa: BLE001  (the command must get an answer, whatever went wrong)
                     reply = {"ok": False, "text": f"Wingsuit failed: {type(exc).__name__}: {exc}"}
