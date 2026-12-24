@@ -284,7 +284,7 @@ def test_a_window_that_moves_during_the_picture(rig, desk, form, monkeypatch):
 def test_a_window_that_changes_during_the_question(rig, desk, form):
     rig("look", "--picture")
 
-    def ask(question, detail, halted):
+    def ask(review, halted):
         move(desk, form, Rect(100, 100, 500, 600))
         return "yes"
 
@@ -393,7 +393,7 @@ def test_sending_is_asked_about(rig, desk, form):
 def test_the_model_can_ask_about_anything_else(rig, desk, form):
     rig.stage.answers = ["no"]
     assert not rig("click", "Save", "--confirm", "Overwrite the letter").ok
-    assert rig.stage.asked == [("Overwrite the letter", "in Letter - Editor")]
+    assert [r.claim for r in rig.stage.reviews] == ["Overwrite the letter"]
 
 
 def test_a_yes_in_a_small_dialog_about_deleting_is_asked_about(rig, desk, form):
@@ -411,7 +411,8 @@ def test_enter_in_a_chat_shows_the_person_what_would_be_sent(rig, desk):
     rig.stage.answers = ["no"]
     reply = rig("type", "I am late\nsorry", "--enter")
     assert not reply.ok
-    assert rig.stage.asked == [("Send this in Ana - WhatsApp?", "I am late sorry")]
+    assert [(f.name, f.value) for f in rig.stage.reviews[0].facts] == [
+        ("Action", "Press enter"), ("Conversation", "Ana"), ("Message", "I am late sorry")]
     assert not desk.did("key")
     assert desk.did("newline") == [("newline", (SHIFT, ENTER))]  # a line break must not send half of it
 
@@ -541,7 +542,7 @@ def test_a_stopped_command_does_not_go_on_when_new_work_is_allowed(rig, desk, fo
 
 @pytest.mark.parametrize("command", [["click", "Send"], ["click", "Send", "--quiet"]])
 def test_a_yes_after_a_stop_does_nothing(rig, desk, form, command):
-    def ask(question, detail, halted):
+    def ask(review, halted):
         rig.engine.stop()
         rig.engine.resume()
         assert halted()

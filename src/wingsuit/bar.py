@@ -29,6 +29,7 @@ from PySide6.QtWidgets import (
     QLayout,
     QMenu,
     QPlainTextEdit,
+    QScrollArea,
     QTextBrowser,
     QVBoxLayout,
     QWidget,
@@ -36,9 +37,10 @@ from PySide6.QtWidgets import (
 
 from wingsuit import dock, theme, win32
 from wingsuit.config import MODES, SCOPES
-from wingsuit.controls import Button, Chip, Elided, IconButton, Status
+from wingsuit.controls import TARGET, Button, Check, Chip, Elided, Facts, IconButton, Status, announce, breakable
 from wingsuit.dock import Place
 from wingsuit.overlay import hide_from_capture
+from wingsuit.review import Review
 from wingsuit.win32 import Rect
 
 MARGIN = 22  # room for the shadow
@@ -46,6 +48,7 @@ INSIDE = 16  # from its edge to what is in it
 REPLY_MAX = 340
 WORDS_LEAST = 150  # with less room than this beside the buttons, they get a row of their own
 STEPS_SHOWN = 6
+FACTS_LEAST = 72  # of a long question at least this much shows, and the rest scrolls
 NOT_YET_MS = 450  # so that a click meant for what was there before does nothing
 MODE_HELP = {"ask": "Asks you before it sends, pays or deletes", "show": "Points and explains, never clicks",
              "free": "Acts without asking you"}
@@ -57,14 +60,14 @@ SCOPE_NOTE = ("What Wingsuit may see and pass on to your model. Text in controls
 
 @dataclass(eq=False)
 class Question:
-    text: str
-    detail: str
+    review: Review
     answer: str = "late"
     done: threading.Event = field(default_factory=threading.Event)
 
     def settle(self, answer: str) -> None:
-        self.answer = answer
-        self.done.set()
+        if not self.done.is_set():  # it is answered once
+            self.answer = answer
+            self.done.set()
 
 
 class Field(QPlainTextEdit):
@@ -109,6 +112,7 @@ class Bar(QWidget):
     allowed = Signal()
     paused = Signal()
     took = Signal()  # the person wants control
+    edited = Signal()  # instead of an answer: they want to change something first
     resumed = Signal()
     talk = Signal()  # the microphone button: start, or stop and send
     mode_chosen = Signal(str)
@@ -126,6 +130,7 @@ class Bar(QWidget):
         self.typing = False  # read from other threads: a message is being written here
         self.recordable = False
         self.question: Question | None = None
+        self._answerable = False
         self.shortcut = ""
         self.places: dict[str, Place] = {}  # where the person has put it, by the name of the monitor
         self._edge: bool | None = None  # out of the way for now: at the upper edge or the lower one
@@ -186,14 +191,34 @@ class Bar(QWidget):
             label.setWordWrap(True)
             label.setTextFormat(Qt.TextFormat.PlainText)  # part of it comes from the screen
             inside.addWidget(label)
+        self.facts = Facts()
+        self.claim, self.hint = QLabel(objectName="claim"), QLabel(objectName="ask")
+        self.check = Check("")
+        self.check.setMinimumHeight(TARGET)
+        self.check.toggled.connect(lambda _: self._allow_yes())
+        self.only = QLabel("This allows only the action above, once.", objectName="note")
+        self.facts_area = QScrollArea(objectName="facts")
+        self.facts_area.setAccessibleName("Details")
+        self.facts_area.setWidgetResizable(True)
+        self.facts_area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.facts_area.setWidget(self.facts)
+        inside.addWidget(self.facts_area)
+        for part in (self.claim, self.check, self.hint, self.only):
+            if isinstance(part, QLabel):
+                part.setWordWrap(True)
+                part.setTextFormat(Qt.TextFormat.PlainText)
+            inside.addWidget(part)
         buttons = QHBoxLayout()
         buttons.setContentsMargins(0, 8, 0, 0)
         buttons.setSpacing(8)
-        self.no, self.yes = Button("No"), Button("Yes", "main")
+        self.no, self.edit, self.yes = Button("Cancel"), Button("Edit first"), Button("Go ahead", "main")
+        self.edit.setToolTip("You have control. It asks again after you resume")
+        self.edit.clicked.connect(self.edited)
         self.no.clicked.connect(lambda: self.reply_to_question("no"))
         self.yes.clicked.connect(lambda: self.reply_to_question("yes"))
         buttons.addStretch(1)
         buttons.addWidget(self.no)
+        buttons.addWidget(self.edit)
         buttons.addWidget(self.yes)
         inside.addLayout(buttons)
 
@@ -254,7 +279,14 @@ class Bar(QWidget):
         foot.addWidget(self.more)
         self.icons = [self.mic, self.more]
 
-        for part in (self.heard, self.reply_box, self.steps, self.card):
+        self.past = QWidget()  # what was said and done before; a question takes its place
+        before = QVBoxLayout(self.past)
+        before.setContentsMargins(0, 0, 0, 0)
+        before.setSpacing(8)
+        for part in (self.heard, self.reply_box, self.steps):
+            before.addWidget(part)
+            part.hide()
+        for part in (self.past, self.card):
             above.addWidget(part)
             part.hide()
         below.addWidget(self.status)
@@ -332,25 +364,44 @@ class Bar(QWidget):
         wide = dock.width(area)
         room = wide - 2 * INSIDE
         self.setFixedWidth(wide + 2 * MARGIN)
+        self.facts.narrow(room < 400)
         narrow = self.stop_button.isVisibleTo(self) and room - self.buttons.sizeHint().width() - 32 < WORDS_LEAST
         self.row.setDirection(QBoxLayout.Direction.TopToBottom if narrow else QBoxLayout.Direction.LeftToRight)
         self.field.setFixedHeight(self.field.lines() * self.field.fontMetrics().lineSpacing() + 6)
         document = self.reply_box.document()
         document.setTextWidth(room)
         self.reply_box.setFixedHeight(min(REPLY_MAX, round(area.h * 0.4), round(document.size().height()) + 4))
-        self.body.setVisible(any(not p.isHidden() for p in (self.heard, self.reply_box, self.steps, self.card)))
+        past = not self.question and any(not p.isHidden() for p in (self.heard, self.reply_box, self.steps))
+        self.past.setVisible(past)
+        self.body.setVisible(past or bool(self.question))
         top = self._place().top
         self.column.setDirection(QBoxLayout.Direction.BottomToTop if top else QBoxLayout.Direction.TopToBottom)
-        for part in (self.buttons, self.status, self.card, self.body, self.strip):  # Qt would measure these anew only later, and the bar would have the size from before
+        self.facts.layout().invalidate()
+        needs = max(0, self.facts.layout().totalHeightForWidth(room - 34))  # the card's margins and border
+        self.facts_area.setFixedHeight(needs)
+        # A scroll bar takes width, so the text would wrap once more, and need the scroll bar only for that.
+        self.facts_area.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        high = self._high()
+        over = high - (area.h - 2 * dock.GAP + 2 * MARGIN) if self.question else 0
+        if over > 0:
+            self.facts_area.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+            self.facts_area.setFixedHeight(max(min(needs, FACTS_LEAST), needs - over))
+            high = self._high()
+        self.facts_area.setFocusPolicy(Qt.FocusPolicy.TabFocus if over > 0 else Qt.FocusPolicy.NoFocus)
+        self.resize(self.width(), high)
+        self._ratio = self.devicePixelRatioF()
+        self.place()
+
+    def _high(self) -> int:
+        """The height that everything in it needs together."""
+        # Qt would measure these anew only later, and the bar would have the size from before.
+        for part in (self.buttons, self.status, self.past, self.facts, self.card, self.body, self.strip):
             part.layout().invalidate()
             part.updateGeometry()
         self.column.activate()
         # The least height that Qt knows is for text wrapped at its narrowest, and too much for this width.
-        high = (self.column.totalHeightForWidth(self.width()) if self.column.hasHeightForWidth()
+        return (self.column.totalHeightForWidth(self.width()) if self.column.hasHeightForWidth()
                 else self.column.totalSizeHint().height())
-        self.resize(self.width(), high)
-        self._ratio = self.devicePixelRatioF()
-        self.place()
 
     def place(self) -> None:
         x, y = dock.corner(self.area(), self.width() - 2 * MARGIN, self.height() - 2 * MARGIN, self._place())
@@ -370,7 +421,7 @@ class Bar(QWidget):
         """Whether the mouse is on one of its buttons, which must not run away then."""
         at = QCursor.pos()
         return any(b.isVisible() and QRect(b.mapToGlobal(QPoint(0, 0)), b.size()).contains(at)
-                   for b in (self.stop_button, self.pause_button, self.take_button, self.no, self.yes))
+                   for b in (self.stop_button, self.pause_button, self.take_button, self.no, self.edit, self.check, self.yes))
 
     def dodge(self, rect: Rect) -> None:
         """Out of the way of what is going to be used. What the person chose is kept for the next time it opens."""
@@ -589,15 +640,48 @@ class Bar(QWidget):
 
     # ---- questions ------------------------------------------------------------------------------------------------------
     def ask(self, question: Question) -> None:
-        self.question = question
-        self.asked.setText(question.text)
-        self.detail.setText(question.detail)
-        self.detail.setVisible(bool(question.detail))
-        self.yes.setEnabled(False)  # so that a click meant for something else is not a yes
-        QTimer.singleShot(NOT_YET_MS, lambda: self.yes.setEnabled(self.question is question))  # not for a later one
+        if self.question:
+            self.withdraw(self.question)
+        self.question, review = question, question.review
+        self.asked.setText(breakable(review.question))
+        self.detail.setText(breakable(f"in {review.where}"))
+        self.detail.setVisible(bool(review.where))
+        self.facts.tell([(f.name, f.value, f.known) for f in review.facts])
+        self.claim.setText(breakable(f"The model says, unchecked: {review.claim}"))
+        self.claim.setVisible(bool(review.claim))
+        self.only.setText((f"{review.more} more filled-in fields are not shown. " if review.more else "")
+                          + "This allows only the action above, once.")
+        self.check.setText(review.check)
+        self.check.setAccessibleName(review.check)
+        self.check.setChecked(False)
+        self.check.setVisible(bool(review.check))
+        self.hint.hide()
+        self.edit.setVisible(review.editable)
+        self.yes.setText(review.verb)
+        self.card.setAccessibleName(f"{review.question} " + ". ".join(f"{f.name}: {f.value}" for f in review.facts))
+        self._answerable = False  # so that a click meant for something else is not a yes
+        self._allow_yes()
+        QTimer.singleShot(NOT_YET_MS, self, lambda: self._now_answerable(question))
+        announce(self.card, self.card.accessibleName())
         self.card.show()
         self.open(focus=False)
         self._render()
+
+    def _now_answerable(self, question: Question) -> None:
+        if self.question is question:  # and not a later one
+            self._answerable = True
+            self._allow_yes()
+
+    def _allow_yes(self) -> None:
+        review = self.question.review if self.question else None
+        self.yes.setEnabled(bool(review) and self._answerable and (not review.check or self.check.isChecked()))
+
+    def tell_how(self, words: str) -> None:
+        """Why what was said or written does not count as an answer."""
+        self.hint.setText(words)
+        self.hint.show()
+        announce(self.card, words)
+        self.fit()
 
     def reply_to_question(self, answer: str) -> None:
         question, self.question = self.question, None

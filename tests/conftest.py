@@ -211,6 +211,7 @@ class FakeStage:
         self.marks: list[Mark] = []
         self.answers: list[str] = []
         self.asked: list[tuple[str, str]] = []
+        self.reviews: list[Any] = []
         self.said: list[tuple[str, bool]] = []
         self.took_over: list[bool] = []
         self.holds = 0
@@ -247,8 +248,9 @@ class FakeStage:
     def typing(self) -> bool:
         return self.writing
 
-    def ask(self, question: str, detail: str, halted: Callable[[], bool]) -> str:
-        self.asked.append((question, detail))
+    def ask(self, review: Any, halted: Callable[[], bool]) -> str:
+        self.asked.append((f"{review.action}?", f"in {review.where}"))
+        self.reviews.append(review)
         return self.answers.pop(0) if self.answers else "yes"
 
 

@@ -26,6 +26,7 @@ from wingsuit.inputs import ENTER, SHIFT, BadKey, Hands, modifiers_down, parse_c
 from wingsuit.lease import KINDS, Barred, Busy, Caller, Lease, Leases
 from wingsuit.observe import Display, Observation, Outside, Place, Scene, Stale
 from wingsuit.policy import BLIND, Policy
+from wingsuit.review import Review, compose, conversation
 from wingsuit.safety import SPACE
 from wingsuit.uia import Control, Reader, Unreadable, shorten
 from wingsuit.win32 import Rect, Window
@@ -175,7 +176,7 @@ class Stage(Protocol):
     def held(self) -> None: ...  # it paused by itself, because the person used the mouse or keyboard
     def typing(self) -> bool: ...  # the person is writing or saying a message to Wingsuit
     def make_way(self, rect: Rect) -> None: ...
-    def ask(self, question: str, detail: str, halted: Callable[[], bool]) -> str: ...  # "yes", "no" or "late"
+    def ask(self, review: Review, halted: Callable[[], bool]) -> str: ...  # "yes", "no", "edit" or "late"
 
 
 @dataclass
@@ -553,15 +554,18 @@ class Engine:
                 self.handoff.work(State.RUNNING)
                 self.stage.person(False)
 
-    def ask(self, question: str, detail: str = "") -> None:
+    def ask(self, review: Review) -> None:
         if self.settings["mode"] == "free":
             return
         self.handoff.work(State.REVIEWING)
         try:
-            answer = self.stage.ask(question, detail, self.halted)
+            answer = self.stage.ask(review, self.halted)
         finally:
             self.handoff.work(State.RUNNING)
-        self.heed_hands()  # a yes from before a pause is not used after it
+        if answer == "edit":
+            self.take_over()  # here too, as the answer can be quicker than the app
+        # A yes from before a pause is not used after it.
+        self.heed_hands("They were asked, and chose to edit it first." if answer == "edit" else "")
         if answer == "late":
             raise NoAnswer("The person did not answer, so nothing was done.")
         if answer != "yes":
@@ -569,9 +573,9 @@ class Engine:
         self.watcher.last_input = 0.0  # answering was not taking over
         self._run.settled = False
 
-    def heed_hands(self) -> None:
-        self.alive()
-        self.hand_back()
+    def heed_hands(self, done: str = "") -> None:
+        self.alive(done)
+        self.hand_back(done)
 
     def subject(self, client: Client, hwnd: int, action: str, *targets: Control | None) -> Subject:
         w = win32.window(hwnd)
@@ -579,12 +583,20 @@ class Engine:
         return Subject(self._who, client.seen.id if client.seen else 0, action, hwnd, w.pid if w else 0,
                        digest(steady(w.title)) if w else "", tuple(map(identity, targets)), form)
 
-    def review(self, question: str, detail: str, subject: Callable[[], Subject]) -> Decision | None:
+    def card(self, w: Window | None, kind: str, action: str, claim: str = "", message: str = "", dialog: str = "",
+             unread: bool = False) -> Review:
+        """What the person gets to see, read from the window now."""
+        if w is None:
+            return compose(kind, action, "", (), claim, message, dialog, unread=unread)
+        return compose(kind, action, shorten(w.title or w.exe, 60), self.reader.controls(self.scope(w)), claim, message,
+                       dialog, conversation(w.exe, w.title), unread)
+
+    def review(self, card: Callable[[], Review], subject: Callable[[], Subject]) -> Decision | None:
         """Ask, and keep what the answer was about. None when the person does not want to be asked."""
         if self.settings["mode"] == "free":
             return None
         about = subject()  # before the question: what changes while they read it was not agreed to
-        self.ask(question, detail)
+        self.ask(card())  # read after that, so what it shows is never older than what is compared
         return Decision(about, time.monotonic())
 
     def agreed(self, decision: Decision | None, subject: Callable[[], Subject]) -> None:
@@ -1169,7 +1181,7 @@ class Engine:
         return Reply(f"Wingsuit {mode}. It may see {sees}.{front}{use}{stopped}")
 
     # ---- do ---------------------------------------------------------------------------------------------------------
-    def check_label(self, client: Client, spot: Spot, why: str, action: str) -> Decision | None:
+    def check_label(self, client: Client, spot: Spot, why: str, action: str, verb: str = "Click") -> Decision | None:
         """Ask first when it says that it sends, pays or deletes, or when the model asked for it."""
         def there() -> Control | None:
             return spot.control or self.reader.at(*spot.point)
@@ -1178,8 +1190,13 @@ class Engine:
         w = win32.window(hwnd)
         around_it = [o.name for o in client.controls.values() if c and o.hwnd == spot.hwnd and o.role == "text"]
         name = c.name if c else ""
-        if why or (c and c.role != "field" and safety.risky_label(name, around_it if len(around_it) < 25 else ())):
-            return self.review(why or f'Click "{name}"?', f"in {shorten(w.title or w.exe, 60)}" if w else "",
+        around_it = around_it if len(around_it) < 25 else []
+        if why or (c and c.role != "field" and safety.risky_label(name, around_it)):
+            dialog = safety.consequence(name, around_it)
+            kind = safety.dialog_kind(dialog) if dialog else safety.kind(name)
+            what = f'{verb} "{shorten(name, 60)}"' if name else f"{verb} a point in the picture"
+            return self.review(lambda: self.card(w, kind, what, why, dialog=dialog,
+                                                 unread=not name),
                                lambda: self.spot_subject(client, spot, action))
         return None
 
@@ -1205,7 +1222,9 @@ class Engine:
             if spot.control and not spot.control.enabled:
                 raise Refused(f'"{spot.label}" is disabled, so clicking it does nothing.')
             if decision is None:
-                decision = self.check_label(client, spot, a.confirm, action)
+                verb = ("Right-click" if a.right else "Middle-click" if a.middle else "Double-click" if a.double
+                        else "Click")
+                decision = self.check_label(client, spot, a.confirm, action, verb)
                 if decision:  # the answer may have taken a while
                     self.agreed(decision, lambda: self.spot_subject(client, spot, action))
                     self.here(client, target)
@@ -1337,7 +1356,7 @@ class Engine:
         """*field*: where it has just typed, which must still have the keyboard for the first key."""
         parsed = [parse_chord(c) for c in chords]
         left = [c for _ in range(max(1, min(times, 100))) for c in chords]
-        total, app = len(left), shorten(w.title or w.exe, 60)
+        total = len(left)
         action = digest("keys", left, why, written)
         ours = not win32.same_app(win32.foreground(), w.hwnd)  # the bar has the keyboard, and tells nothing about the app
         where = field or (client.focus if ours else self.reader.focused())
@@ -1350,12 +1369,13 @@ class Engine:
             return self.subject(client, w.hwnd, action, self.reader.refresh(where) if where else None)
 
         decision = None
-        if why:
-            decision = self.review(why, f"in {app}", about)
-        elif any(safety.keys_send(k, w.exe, w.title, name) for k in parsed):
-            decision = self.review(f"Send this in {app}?", shorten(written or (where.value if where else ""), 400), about)
-        elif any(safety.keys_delete(k, w.exe) for k in parsed):
-            decision = self.review("Delete what is selected?", f"in {app}", about)
+        sends = any(safety.keys_send(k, w.exe, w.title, name) for k in parsed)
+        deletes = any(safety.keys_delete(k, w.exe) for k in parsed)
+        if why or sends or deletes:
+            kind = safety.keys_kind(w.exe, w.title) if sends else "delete" if deletes else "other"
+            press = f"Press {shorten(' '.join(chords), 60)}" + (f", {times} times" if times > 1 else "")
+            message = written or (where.value if sends and where and not where.password else "")
+            decision = self.review(lambda: self.card(w, kind, press, why, message), about)
 
         def in_place(want: Control | None) -> None:
             if not self.in_front(client):
@@ -1387,7 +1407,7 @@ class Engine:
                 yes = decision
                 if yes is None and has and safety.keys_press(parse_chord(left[0]), has.role) \
                         and safety.risky_label(has.name):
-                    yes = self.review(f'Press "{has.name}"?', f"in {app}",
+                    yes = self.review(lambda has=has: self.card(w, safety.kind(has.name), f'Press "{shorten(has.name, 60)}"'),
                                       lambda has=has: self.subject(client, w.hwnd, action, self.reader.refresh(has)))
                     self.here(client)
                     self.hold_front()
@@ -1477,7 +1497,9 @@ class Engine:
                 return replace(whole, targets=(*whole.targets, *self.spot_subject(client, end, action).targets))
 
             if a.confirm and decision is None:
-                decision = self.review(a.confirm, "", about)
+                what = f"Drag {shorten(start.label, 40)} to {shorten(end.label, 40)}"
+                over = win32.window(win32.under(*start.point))
+                decision = self.review(lambda: self.card(over, "other", what, a.confirm), about)
                 self.agreed(decision, about)
                 start, end = find()
             self.reach(start)

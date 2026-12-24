@@ -23,6 +23,7 @@ from wingsuit import theme, win32
 from wingsuit.bar import Bar, Question
 from wingsuit.config import DEFAULTS, MODES
 from wingsuit.controls import STATES, TARGET, Button, Chip, IconButton, Spinner, Status
+from wingsuit.review import Review
 from wingsuit.settings import Settings
 
 
@@ -146,7 +147,7 @@ def test_the_bar_has_no_coloured_frame_while_it_works(bar, monkeypatch):
 # ---- names, sizes, keyboard ------------------------------------------------------------------------------------------------
 def test_every_button_has_a_name_and_is_large_enough(bar, settings):
     bar.working("Clicking Save")
-    bar.ask(Question("Send this?", "in Mail"))
+    bar.ask(Question(Review("send", "Click Send", "Mail", editable=True)))
     bar.mode_button.pick("show")
     assert bar.mode_button.accessibleName() == f"What it may do: {MODES['show']}"
     for window in (bar, settings):
@@ -161,7 +162,7 @@ def test_every_button_has_a_name_and_is_large_enough(bar, settings):
 
 def test_tab_reaches_every_button_of_the_bar(bar):
     bar.working("Clicking Save")
-    bar.ask(Question("Send this?", ""))
+    bar.ask(Question(Review("send", "Click Send", "", editable=True)))
     bar.yes.setEnabled(True)
     bar.field.setPlainText("Hi")
     bar.activateWindow()

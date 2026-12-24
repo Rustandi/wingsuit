@@ -17,6 +17,7 @@ from wingsuit import controls, dock, theme, win32
 from wingsuit.controls import STATES
 from wingsuit.dock import GAP, Place
 from wingsuit.engine import PARSER, step_of
+from wingsuit.review import Fact, Review
 from wingsuit.win32 import Rect
 
 
@@ -120,7 +121,7 @@ def test_stop_stays_where_it_is_when_the_bar_grows(make, top):
     b._toggle_steps()
     assert b.height() > height
     assert stop_at(b) == before
-    b.ask(module.Question("Send this?", "in Mail"))
+    b.ask(module.Question(Review("send", "Click Send", "Mail", editable=True)))
     assert stop_at(b) == before
 
 
@@ -313,3 +314,89 @@ def test_a_private_window_is_not_named(rig, desk):
     desk.window("Hush - Bitwarden", "Bitwarden.exe")
     rig.engine.note_front()
     assert rig.engine.target() == "Private window"
+
+
+# ---- reviews -----------------------------------------------------------------------------------------------------------------
+def test_a_later_question_starts_from_nothing(make):
+    b = make("waiting, not readable")
+    first = b.question
+    b.check.click()
+    b.tell_how("Tick the box")
+    assert b.yes.isEnabled()
+    second = module.Question(Review("send", "Click Send", "Mail", check="I have checked it"))
+    b.ask(second)
+    assert first.answer == "late"
+    assert first.done.is_set()
+    assert not b.check.isChecked()
+    assert not b.hint.isVisible()
+    b._now_answerable(first)  # the timer of the one before
+    b.check.click()
+    assert not b.yes.isEnabled()
+    b._now_answerable(second)
+    assert b.yes.isEnabled()
+
+
+def test_a_question_is_answered_once(make):
+    question = make("waiting").question
+    question.settle("no")
+    question.settle("yes")
+    assert question.answer == "no"
+
+
+def test_the_card_says_what_is_known_and_what_is_claimed(make):
+    b = make("waiting, not readable")
+    assert "unchecked" in b.claim.text()
+    assert "4 more" in b.only.text()
+    assert "Who gets it: Not readable" in b.card.accessibleName()
+    assert not make("waiting, dialog").edit.isVisible()  # there is nothing to edit
+
+
+@pytest.mark.parametrize("top", [False, True])
+@pytest.mark.parametrize("high", [560, 700])
+def test_a_long_question_does_not_push_stop_off_a_small_monitor(make, high, top):
+    b = make("running", 1000)
+    b.area = lambda: Rect(0, 0, 1000, high)
+    b._edge = top
+    b.reply("A long answer. " * 200)
+    b.list_steps(["Clicked Save"] * 6, 9)
+    b._toggle_steps()
+    facts = tuple(Fact(f"Field {i}", "word " * 16) for i in range(9))
+    b.ask(module.Question(Review("send", "Click Send", "Mail", facts, claim="Send it", check="I have checked it")))
+    QApplication.processEvents()
+    assert b.y() + module.MARGIN >= GAP
+    assert b.y() + b.height() - module.MARGIN <= high - GAP
+    assert b.facts_area.verticalScrollBar().maximum() > 0
+    assert b.facts_area.focusPolicy() == Qt.FocusPolicy.TabFocus  # so that the keyboard can scroll it
+    assert not b.reply_box.isVisible()
+    for button in (b.stop_button, b.no, b.yes):
+        assert button.height() >= button.sizeHint().height()
+        assert b.rect().contains(button.mapTo(b, button.rect().bottomRight()))
+    b.reply_to_question("no")
+    assert b.reply_box.isVisible()
+
+
+@pytest.mark.parametrize("top", [False, True])
+def test_a_bar_that_is_too_high_keeps_stop_in_view(top):
+    area = Rect(0, 0, 800, 300)
+    _, y = dock.corner(area, 500, 400, Place(top=top))
+    assert (y == GAP) if top else (y + 400 == area.bottom - GAP)
+
+
+def test_details_that_fit_do_not_scroll(make):
+    def ask(b, message):
+        b.ask(module.Question(Review("send", "Click Send", "Mail", (Fact("Message", message),))))
+        QApplication.processEvents()
+
+    probe, tight = make("running"), []
+    for words in range(5, 10):
+        for letters in range(1, 20):
+            message = "word " * words + "i" * letters
+            ask(probe, message)
+            wide, layout = probe.facts_area.width(), probe.facts.layout()
+            if layout.totalHeightForWidth(wide) < layout.totalHeightForWidth(wide - 8):
+                tight.append(message)  # it fits, but not beside a scroll bar
+    assert tight
+    for message in tight[:3]:
+        b = make("running")  # a new one, as the scroll bar came with the first question
+        ask(b, message)
+        assert b.facts_area.verticalScrollBar().maximum() == 0

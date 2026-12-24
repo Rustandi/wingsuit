@@ -36,6 +36,12 @@ To update, run `wingsuit quit`, `uv tool upgrade wingsuit` and `wingsuit setup`.
 The bar also says how much it may do. **Ask first** asks before it sends, pays or deletes. **Only show me** never clicks.
 **Don't ask** is for when you trust it.
 
+When it asks, a card shows what it read from the screen: the button, who gets it, what is filled in. What the model says about
+it is marked as unchecked, and what could not be read says so. When that is the recipient or the amount, you have to tick that
+you checked it yourself. **Edit first** gives you control; it asks again when the action is still wanted. You can also answer by
+writing or saying yes or no. Of spoken words only a clear yes counts, and only when you began to speak after the card was there.
+Read aloud, a question leaves out names and values.
+
 Beside it, **Sees** says what of your screen it may see, and so pass on to your model:
 
 | Sees | |

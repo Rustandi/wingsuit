@@ -17,6 +17,7 @@ from wingsuit import theme, win32
 from wingsuit.bar import MARGIN, Bar, Question
 from wingsuit.config import MODES, SCOPES
 from wingsuit.controls import STATES, Button, Chip, IconButton, Status
+from wingsuit.review import Fact, Review
 from wingsuit.win32 import Rect
 
 WORDS = {
@@ -95,6 +96,12 @@ def _steps(b: Bar) -> None:
     b._open_steps(True)
 
 
+def _ask(b: Bar, review: Review) -> None:
+    b.working("Clicking Send")
+    b.ask(Question(review))
+    b._now_answerable(b.question)
+
+
 BARS = {
     "ready": lambda b: b.rest(),
     "listening": lambda b: b.listen("listening"),
@@ -103,7 +110,16 @@ BARS = {
     "running, with steps": lambda b: (b.working("Saving the draft"), _steps(b)),
     "running, outside": lambda b: (b.list_steps(STEPS, 4), b.working(LONG, outside=True)),
     "guiding": lambda b: b.guiding('Your turn: click "Gift wrap"'),
-    "waiting": lambda b: (b.working("Clicking Send"), b.ask(Question('Click "Send request"?', "in New parcel"))),
+    "waiting": lambda b: _ask(b, Review("send", 'Click "Send request"', "New parcel", (
+        Fact("Action", 'Click "Send request"'), Fact("Recipient", "Rustandi"), Fact("Size", "Large"),
+        Fact("Gift wrap", "On")), editable=True)),
+    "waiting, not readable": lambda b: _ask(b, Review("send", 'Click "Absenden"', LONG, (
+        Fact("Action", 'Click "Absenden"'), Fact("Who gets it", "Not readable", False),
+        Fact("Reply to", "paketanforderungen.geschenkverpackung@expresszustellung.example.test"),
+        Fact("Message", f"{LONG}. " * 3)), 4,
+        "Send the parcel request to Rustandi", "I have checked who gets it", True)),
+    "waiting, dialog": lambda b: _ask(b, Review("delete", 'Click "OK"', "Files", (
+        Fact("Action", 'Click "OK"'), Fact("The dialog says", "This permanently deletes 3 files.")))),
     "paused": lambda b: b.held("You have control", "The model is still working"),
     "stopped": lambda b: b.halted("Stopped", "Write what to do instead, or allow it again"),
     "problem": lambda b: b.trouble("Freehand cannot be reached", "Trying again. Its task may still go on", active=True),
@@ -134,6 +150,8 @@ def cut_off(b: Bar) -> list[str]:
     """What does not fit in the bar, or lies on top of something else."""
     room = b.rect().adjusted(MARGIN, MARGIN, -MARGIN, -MARGIN)
     bad, seen = [], []
+    if b.facts_area.isVisible() and b.facts_area.verticalScrollBar().maximum() > 0:
+        bad.append("the details scroll")
     for w in b.findChildren(QWidget):
         if not w.isVisible() or w.window() is not b or not isinstance(w, (Button, QLabel, QTextBrowser)):
             continue
@@ -145,6 +163,10 @@ def cut_off(b: Bar) -> list[str]:
         least = w.sizeHint().height() if isinstance(w, Button) else w.fontMetrics().height()
         if w.height() < least:
             bad.append(f"flat {name}")
+        if isinstance(w, QLabel) and w.wordWrap():
+            words = w.fontMetrics().boundingRect(QRect(0, 0, w.width(), 9999), Qt.TextFlag.TextWordWrap, w.text())
+            if words.width() > w.width():
+                bad.append(f"too long {name}")
         if isinstance(w, QLabel) and w.wordWrap() and w.height() < w.heightForWidth(w.width()):
             bad.append(f"cut {name}")
         bad += [f"{name} on {other}" for r, other in seen if r.intersects(at)]

@@ -168,8 +168,8 @@ CHANGES = {
 def test_a_form_that_changes_needs_another_yes(rig, desk, form, change, when):
     rig("look")
 
-    def ask(question, detail, halted):
-        rig.stage.asked.append((question, detail))
+    def ask(review, halted):
+        rig.stage.asked.append(review)
         if len(rig.stage.asked) == 1 and when == "asked":
             CHANGES[change](desk, form)
         return "yes"

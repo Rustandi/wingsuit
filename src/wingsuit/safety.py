@@ -29,6 +29,18 @@ _CHAT_APPS = re.compile(r"whatsapp|telegram|signal|discord|slack|teams|messenger
                         r"google chat|instagram|messages", re.IGNORECASE)
 _MAIL_AND_SOCIAL = re.compile(r"gmail|outlook|thunderbird|\bmail\b|linkedin|facebook|\bx\b|twitter|reddit|github", re.IGNORECASE)
 _SEARCH = re.compile(r"search|find|jump|filter|cari|buscar|suche|recherch|zoek|address", re.IGNORECASE)
+# What a label says that it does. The words are among those above; this only sorts them.
+_KINDS = {
+    "send": re.compile(r"(?:send|enviar|envoyer|senden|kirim|invia|verzenden|отправить|إرسال)\b|送信|发送|發送|보내기|전송",
+                       re.IGNORECASE),
+    "submit": re.compile(r"submit\b", re.IGNORECASE),
+    "publish": re.compile(r"(?:post|publish|tweet|publicar|publier|veröffentlichen|terbitkan)\b", re.IGNORECASE),
+    "pay": re.compile(r"(?:pay|buy|purchase|place (?:your )?order|order now|check ?out|book now|donate|transfer|pagar|"
+                      r"comprar|payer|acheter|bezahlen|kaufen|bayar|beli|paga|acquista|betalen|kopen|купить|оплатить|"
+                      r"شراء|دفع)\b|購入|支払|支付|购买|구매|결제", re.IGNORECASE),
+    "delete": re.compile(r"(?:delete|remove|erase|discard|don.t save|empty|permanently|eliminar|borrar|excluir|apagar|"
+                         r"supprimer|löschen|hapus|elimina|verwijderen|удалить|حذف)\b|削除|删除|刪除|삭제", re.IGNORECASE),
+}
 DELETE, SPACE = 0x2E, 0x20
 
 
@@ -38,6 +50,24 @@ def risky_label(name: str, around: Iterable[str] = ()) -> bool:
     if _STARTS.match(name) or (len(name) < 60 and _ANYWHERE.search(name)):
         return True
     return bool(_GENERIC.match(name) and any(_CONSEQUENCE.search(text) for text in around))
+
+
+def kind(label: str) -> str:
+    """What sort of thing it says it does: a key of _KINDS, or "other"."""
+    return next((name for name, words in _KINDS.items() if words.match(label.strip())), "other")
+
+
+def consequence(name: str, around: Iterable[str]) -> str:
+    """The text of a dialog that says what its Yes or OK would do."""
+    return next((text for text in around if _CONSEQUENCE.search(text)), "") if _GENERIC.match(name.strip()) else ""
+
+
+def dialog_kind(text: str) -> str:
+    """The same as kind(), from the text of a dialog and not from its button."""
+    if re.search(r"delet|remov|eras|permanent|discard|will lose|hapus|elimin|supprim|lösch|borrar|excluir", text,
+                 re.IGNORECASE):
+        return "delete"
+    return "pay" if re.search(r"\bpay|purchas", text, re.IGNORECASE) else "other"
 
 
 def is_chat(exe: str, title: str) -> bool:
@@ -51,6 +81,12 @@ def keys_send(keys: Sequence[int], exe: str, title: str, field: str) -> bool:
     if list(keys) == [ENTER]:
         return is_chat(exe, title)
     return list(keys) == [CTRL, ENTER] and (is_chat(exe, title) or bool(_MAIL_AND_SOCIAL.search(f"{exe} {title}")))
+
+
+def keys_kind(exe: str, title: str) -> str:
+    """What such a key press does there: a message has somebody who gets it, a post does not."""
+    mail = re.search(r"mail|outlook|thunderbird", f"{exe} {title}", re.IGNORECASE)
+    return "send" if mail or is_chat(exe, title) else "publish"
 
 
 def keys_press(keys: Sequence[int], role: str) -> bool:

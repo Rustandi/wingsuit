@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
-from PySide6.QtCore import QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QPainter, QPaintEvent, QPen, QWheelEvent
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtGui import QPainter, QPaintEvent, QWheelEvent
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -22,7 +22,7 @@ from PySide6.QtWidgets import (
 
 from wingsuit import theme
 from wingsuit.config import MODES, PACES, SCOPES, SHORTCUTS
-from wingsuit.controls import TARGET, Button
+from wingsuit.controls import TARGET, Button, Check
 from wingsuit.inputs import BadKey, parse_chord
 from wingsuit.voice import SIZES, microphones
 
@@ -40,30 +40,6 @@ class Choice(QComboBox):
 
     def wheelEvent(self, e: QWheelEvent) -> None:
         e.ignore()  # it scrolls the window, and never changes a setting by accident
-
-
-class Check(QCheckBox):
-    """Drawn here, because the Windows style ticks in the system's accent colour whatever the style sheet says."""
-
-    def paintEvent(self, _: QPaintEvent) -> None:
-        t, on = theme.current(), self.isChecked()
-        p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        box = QRectF(4.5, (self.height() - 17) / 2, 17, 17)
-        if self.hasFocus():
-            p.setPen(QPen(QColor(t.focus), 2))
-            p.drawRoundedRect(box.adjusted(-3.5, -3.5, 3.5, 3.5), 8, 8)
-        p.setPen(QPen(QColor(t.accent if on else t.edge), 1.2))
-        p.setBrush(QColor(t.accent if on else t.raised))
-        p.drawRoundedRect(box, 4.5, 4.5)
-        if on:
-            p.setPen(QPen(QColor(t.on_accent), 2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap,
-                          Qt.PenJoinStyle.RoundJoin))
-            x, y = box.x(), box.y()
-            p.drawPolyline([QPointF(x + 4.4, y + 8.8), QPointF(x + 7.3, y + 11.7), QPointF(x + 12.8, y + 5.6)])
-        p.setPen(QColor(t.ink))
-        p.drawText(self.rect().adjusted(30, 0, 0, 0), Qt.AlignmentFlag.AlignVCenter, self.text())
-        p.end()
 
 
 class Settings(QDialog):
