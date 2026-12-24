@@ -49,6 +49,8 @@ Beside it, **Sees** says what of your screen it may see, and so pass on to your 
 also in the middle of a task, but what your model already has cannot be taken back. It limits Wingsuit only: Freehand's own
 shell can still do whatever your account can.
 
+The bar follows Windows: light or dark, its contrast themes, and **Animation effects** when you have turned them off.
+
 Model, effort, mouse speed, voice and your own instructions are in Settings.
 
 After `wingsuit setup` you can also ask in any Freehand conversation, in the terminal or its window: "open Paint and draw
@@ -158,6 +160,9 @@ uv run --no-sync pytest -q -rs
 
 The tests in `tests/test_live.py` are skipped there, with the reason "uses the real mouse and keyboard". That is expected;
 any other skip or failure is not.
+
+Colours are in `wingsuit.theme` and buttons in `wingsuit.controls`. To see all of them, light, dark and with a contrast theme,
+run `uv run python tests/gallery.py controls.png`; it paints [this picture](docs/design/controls.png) and opens no window.
 
 To use your changes in the installed command, run `wingsuit quit` and then `uv tool install --reinstall ".[voice]"`.
 
