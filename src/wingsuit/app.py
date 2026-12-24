@@ -28,6 +28,7 @@ from wingsuit.bar import Bar, Question
 from wingsuit.config import SHORTCUTS
 from wingsuit.engine import STOPPED, Engine, Mark, Reply
 from wingsuit.freehand import Freehand, FreehandError
+from wingsuit.handoff import State
 from wingsuit.overlay import Overlay
 from wingsuit.policy import Policy
 from wingsuit.voice import Ear, Mouth, VoiceError
@@ -67,6 +68,7 @@ class Stage(QObject):
     spoke = Signal(str, bool, int)
     did = Signal(str, int)
     handed = Signal(bool, int)
+    paused = Signal()
     in_the_way = Signal(object, object, int)
     asked = Signal(object, int)
     dropped = Signal(object)
@@ -91,6 +93,9 @@ class Stage(QObject):
 
     def person(self, busy: bool) -> None:
         self.handed.emit(busy, self.began())
+
+    def held(self) -> None:
+        self.paused.emit()
 
     def typing(self) -> bool:
         return self.bar.typing or self.talking
@@ -188,6 +193,10 @@ class App(QObject):
         stage.asked.connect(lambda question, stops: self.ask(question) if stops == self.engine.stops
                             else question.settle("late"))
         stage.dropped.connect(bar.withdraw)
+        stage.paused.connect(self.show_held)
+        bar.paused.connect(self.pause)
+        bar.took.connect(self.take_over)
+        bar.resumed.connect(self.resume)
         bar.sent.connect(self.send)
         bar.stopped.connect(self.stop)
         bar.allowed.connect(self.allow)
@@ -273,7 +282,8 @@ class App(QObject):
             self.bar.open(focus=False)
 
     def leave(self) -> None:
-        if not (self.busy or self.bar.question or self.bar.typing or self.engine.halt.is_set()):
+        if not (self.busy or self.bar.question or self.bar.typing or self.engine.halt.is_set()
+                or self.engine.handoff.held):
             self.bar.rest()
             if not self.bar.reply_box.isVisible():
                 self.bar.hide()
@@ -299,13 +309,32 @@ class App(QObject):
         if aloud:
             self.mouth.say(text)
 
+    def work(self, text: str) -> None:
+        """What it does now, unless the person has control: the model may go on thinking then, and that is not news."""
+        if not self.show_held():
+            self.bar.working(text)
+
+    def show_held(self) -> bool:
+        """Goes by how things are now, so it does not matter how late it is called."""
+        view = self.engine.handoff.view
+        if not self.engine.handoff.held:
+            return False
+        if view.state is State.TAKEN:
+            text = "You have control. Resume when you are done."
+        elif view.asked:
+            text = "Paused. Nothing is clicked or typed."
+        else:
+            text = "Paused, as you used the mouse or keyboard."
+        self.bar.held(f"Another conversation: {text}" if view.owner in ("session", "terminal") else text)
+        return True
+
     def doing(self, text: str) -> None:
         if self.engine.halt.is_set():
             return  # from a command that was still under way: the bar goes on saying that everything is stopped
         if text:
-            self.bar.working(text)
+            self.work(text)
         elif self.busy:
-            self.bar.working("Thinking")
+            self.work("Thinking")
         else:
             self.quiet.start()
 
@@ -351,8 +380,11 @@ class App(QObject):
         self.engine.resume()
         self.mouth.say("")
         steering, self.busy = self.busy, True
+        # A new task is a new wish. A correction of one that the person paused themselves waits with it for Resume.
+        if not steering or not self.engine.handoff.view.asked:
+            self.engine.give_back()
         self.bar.said(words)
-        self.bar.working("Thinking" if self.freehand.session else "Starting")
+        self.work("Thinking" if self.freehand.session else "Starting")
         if not steering:
             self.answer_so_far = ""
             self.overlay.clear()
@@ -417,7 +449,8 @@ class App(QObject):
             return
         self.turn = stops
         self.busy = self.live = False
-        self.bar.rest()
+        if not self.show_held():
+            self.bar.rest()
         self.bar.reply(why)
         self.bar.give_back(words)
         self.bar.open(focus=False)
@@ -446,15 +479,15 @@ class App(QObject):
                 self.finished()  # it ended while the connection was down
             case "model_call":
                 self.new_text = True
-                self.bar.working("Thinking")
+                self.work("Thinking")
             case "text":
                 self.answer_so_far = ("" if self.new_text else self.answer_so_far) + event.get("delta", "")
                 self.new_text = False
                 self.bar.reply(self.answer_so_far)
             case "tool_start":
-                self.bar.working(str((event.get("args") or {}).get("description") or "Working"))
+                self.work(str((event.get("args") or {}).get("description") or "Working"))
             case "retry":
-                self.bar.working("The model service is busy. Trying again")
+                self.work("The model service is busy. Trying again")
             case "turn_end" if event.get("status") not in ("replied", "done", "interrupted"):
                 self.answer_so_far = f"Freehand could not finish: {event.get('summary') or event.get('status')}"
                 self.bar.reply(self.answer_so_far)
@@ -465,10 +498,37 @@ class App(QObject):
         self.busy = self.live = False
         self.unread.clear()
         self.engine.leases.release(self.freehand.session, "Your last task has ended.")
-        self.bar.rest()
+        if not self.show_held():
+            self.bar.rest()
         self.bar.open(focus=False)
         if self.settings["speak"]:
             self.mouth.say(re.sub(r"[*_`#]|\(https?://\S+\)", "", self.answer_so_far))
+
+    # ---- pausing ------------------------------------------------------------------------------------------------------
+    def pause(self) -> None:
+        self.engine.pause()
+        self._hands_changed()
+
+    def take_over(self) -> None:
+        self.engine.take_over()
+        self.overlay.clear()
+        self._hands_changed()
+
+    def _hands_changed(self) -> None:
+        self.mouth.say("")
+        if self.bar.question:
+            self.bar.reply_to_question("late")  # it would be about a screen that may change now
+        self.show_held()
+
+    def resume(self) -> None:
+        if not self.engine.handoff.held:
+            return
+        self.engine.give_back()
+        if self.busy or self.engine.running():
+            self.bar.working("Going on")
+        else:  # its task ended meanwhile, and nothing goes on by itself
+            self.bar.rest()
+            self.bar.reply("Nothing is waiting to go on. Write what to do next.")
 
     # ---- stopping -----------------------------------------------------------------------------------------------------
     def on_esc_twice(self) -> None:

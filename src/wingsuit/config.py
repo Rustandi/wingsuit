@@ -16,6 +16,7 @@ DEFAULTS: dict[str, Any] = {
     "shortcut": SHORTCUTS[0],
     "mode": "ask",
     "pace": "balanced",
+    "idle_resume": True,  # go on by itself once the person no longer uses the mouse or keyboard
     "model": "",  # empty: whatever Freehand uses for new sessions
     "effort": "low",
     "scope": "window",  # what of the screen it may see

@@ -58,8 +58,8 @@ fake host without claiming end-to-end integration. No automatic prompt, tool des
    Never transfer an open confirmation or pending input to another conversation. Bound all caches and queues.
 
 **Pause** suspends new dispatch. **Take over** invalidates outstanding targets and awaits explicit Resume. After
-Resume reacquire, reobserve and continue only at a verified boundary. An optional idle-resume setting covers only
-incidental motion. **Stop** invalidates the generation before waiting, clears annotations, cancels pending decisions,
+Resume reacquire, reobserve and continue only at a verified boundary. Idle resume covers only
+incidental motion; it is on by default, by the maintainer's decision, and can be turned off. **Stop** invalidates the generation before waiting, clears annotations, cancels pending decisions,
 releases held inputs, and requests a host interrupt asynchronously. Separate local halt from host acknowledgment.
 Already dispatched OS events and external effects cannot be recalled. Distinguish a stopped task from an uncertain
 in-flight effect. A new, explicit request starts fresh; delayed callbacks and reconnects cannot resurrect the old one.

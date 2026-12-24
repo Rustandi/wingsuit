@@ -213,6 +213,7 @@ class FakeStage:
         self.asked: list[tuple[str, str]] = []
         self.said: list[tuple[str, bool]] = []
         self.took_over: list[bool] = []
+        self.holds = 0
         self.cleared = 0
         self.writing = False
 
@@ -230,6 +231,9 @@ class FakeStage:
     def person(self, busy: bool) -> None:
         self.took_over.append(busy)
 
+    def held(self) -> None:
+        self.holds += 1
+
     def make_way(self, rect: Rect) -> None: ...
 
     def typing(self) -> bool:
@@ -245,7 +249,7 @@ class Rig:
 
     def __init__(self, desk: Desk) -> None:
         self.desk, self.stage, self.watcher, self.hands = desk, FakeStage(), FakeWatcher(), FakeHands(desk)
-        self.settings = {**DEFAULTS, "scope": "display", "private": list(DEFAULTS["private"])}
+        self.settings = {**DEFAULTS, "scope": "display", "idle_resume": True, "private": list(DEFAULTS["private"])}
         self.engine = Engine(self.stage, self.watcher, self.settings, FakeReader(desk), self.hands, object())
 
     def __call__(self, *argv: str, who: Any = "a") -> Reply:
