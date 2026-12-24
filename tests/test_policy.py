@@ -354,7 +354,7 @@ def test_a_change_in_the_middle_of_typing_counts(rig, desk, form, change):
 @pytest.mark.parametrize("change", [{"scope": "none"}, {"mode": "show"}])
 @pytest.mark.parametrize("quiet", [[], ["--quiet"]])
 def test_a_change_during_the_question_counts(rig, desk, form, change, quiet):
-    def ask(question, detail, halted):
+    def ask(review, halted):
         rig.settings.update(change)
         return "yes"
 

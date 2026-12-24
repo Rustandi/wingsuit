@@ -32,6 +32,7 @@ from wingsuit.freehand import Freehand, FreehandError
 from wingsuit.handoff import State
 from wingsuit.overlay import Overlay
 from wingsuit.policy import Policy
+from wingsuit.review import Review
 from wingsuit.voice import Ear, Mouth, VoiceError
 from wingsuit.watch import Watcher
 from wingsuit.win32 import Rect
@@ -41,6 +42,9 @@ STEPS_KEPT = 20
 TAP_MS = 170  # shorter than this, the shortcut opens the bar; longer, it is for talking
 QUIET_AFTER_MS = 9000
 YES = re.compile(r"(yes|yep|yeah|ok|okay|sure|go ahead|do it|send it|ya|iya|boleh|oui|ja|sí|si)[.! ]*", re.IGNORECASE)
+# Of what was heard, only this is a yes: "okay" and "sure" are also what noise is often written down as.
+SAID_YES = re.compile(r"(yes|yes,? please|yes,? (?:do|send|delete) it|send it|do it|go ahead|ya|iya|oui|ja|sí|si)[.! ]*",
+                      re.IGNORECASE)
 NO = re.compile(r"(no|nope|don.?t|cancel|stop|tidak|jangan|batal|non|nein)[.! ]*", re.IGNORECASE)
 READY = ("This message only sets things up, and the person does not see it. Their messages follow, each with what is on "
          "the screen at that moment. Reply now with the single word: ready")
@@ -59,6 +63,7 @@ def first_message(settings: dict[str, Any]) -> str:
 class Take:
     """One time that the person talks, from the microphone to the words."""
     stops: int  # how often they had pressed stop when they began
+    question: Question | None = None  # what was asked then: their words are no answer to a later one
 
 
 class Stage(QObject):
@@ -116,8 +121,8 @@ class Stage(QObject):
             self.in_the_way.emit(rect, moved, self.began())
             moved.wait(0.6)
 
-    def ask(self, question: str, detail: str, halted: Callable[[], bool]) -> str:
-        asked = Question(question, detail)
+    def ask(self, review: Review, halted: Callable[[], bool]) -> str:
+        asked = Question(review)
         self.asked.emit(asked, self.began())
         end = time.monotonic() + ASK_S
         while not asked.done.wait(0.1):
@@ -214,6 +219,7 @@ class App(QObject):
         stage.paused.connect(self.show_held)
         bar.paused.connect(self.pause)
         bar.took.connect(self.take_over)
+        bar.edited.connect(self.edit)
         bar.resumed.connect(self.resume)
         bar.sent.connect(self.send)
         bar.stopped.connect(self.stop)
@@ -397,7 +403,7 @@ class App(QObject):
     def ask(self, question: Question) -> None:
         self.bar.ask(question)
         if self.settings["speak"]:
-            self.mouth.say(f"{question.text} {question.detail}")
+            self.mouth.say(question.review.spoken)
 
     # ---- the conversation ---------------------------------------------------------------------------------------------
     def conversation(self) -> Freehand:
@@ -428,12 +434,25 @@ class App(QObject):
         self.bar.rest()
         self.open()
 
-    def send(self, words: str) -> None:
-        if self.bar.question:
-            yes = bool(YES.fullmatch(words))
-            self.bar.reply_to_question("yes" if yes else "no")
-            if yes or NO.fullmatch(words):
-                return  # anything else is a no that says what to do instead
+    def answered(self, question: Question, words: str, take: Take | None) -> bool:
+        """Whether *words* were about the question, and nothing is left to send. *take*: when they were spoken."""
+        yes, no = bool(YES.fullmatch(words)), bool(NO.fullmatch(words))
+        if take and (yes or no) and take.question is not question:
+            self.bar.tell_how("You said that before this question was here. Please answer it again.")
+            return True
+        if take and yes and not SAID_YES.fullmatch(words):
+            self.bar.tell_how("Please say yes or no, or use the buttons.")
+            return True
+        if yes and not self.bar.yes.isEnabled():
+            self.bar.tell_how("Tick the box first: this could not be read from the screen." if question.review.check else
+                              "The question had only just appeared. Please answer it again.")
+            return True
+        self.bar.reply_to_question("yes" if yes else "no")
+        return yes or no  # anything else is a no that says what to do instead
+
+    def send(self, words: str, take: Take | None = None) -> None:
+        if self.bar.question and self.answered(self.bar.question, words, take):
+            return
         self.engine.resume()
         self.mouth.say("")
         steering, self.busy = self.busy, True
@@ -586,6 +605,15 @@ class App(QObject):
         self.overlay.clear()
         self._hands_changed()
 
+    def edit(self) -> None:
+        """Instead of an answer: the person has control, and what was asked about is asked again if it is still wanted."""
+        self.bar.reply_to_question("edit")  # first, or the question would end without an answer
+        self.engine.take_over()
+        self.overlay.clear()
+        self._hands_changed()
+        if self.bar.isActiveWindow() and self.engine.last_front:
+            win32.activate(self.engine.last_front)
+
     def _hands_changed(self) -> None:
         self.mouth.say("")
         if self.bar.question:
@@ -689,7 +717,7 @@ class App(QObject):
     def listen(self) -> None:
         if self.listening:
             return
-        self.take = Take(self.engine.stops)
+        self.take = Take(self.engine.stops, self.bar.question)
         self.listening = self.stage.talking = True
         self.mouth.say("")
         self.bar.open(focus=False)
@@ -739,7 +767,7 @@ class App(QObject):
             self.take, self.listening = None, False
             self.bar.listen("")
         if words:
-            self.send(words)
+            self.send(words, take)
         elif problem and latest:
             self.bar.reply(problem)
         if latest:

@@ -22,7 +22,10 @@ from wingsuit.engine import Mark, Reply
 from wingsuit.freehand import FreehandError
 from wingsuit.handoff import Handoff
 from wingsuit.lease import IDLE_S, Caller, Leases, Process
+from wingsuit.review import Fact, Review
 from wingsuit.win32 import Rect
+
+ASKED = Review("send", 'Click "Send"', "Mail", (Fact("To", "Ana"),), editable=True)
 
 
 class FakeFreehand:
@@ -371,7 +374,7 @@ def test_a_new_conversation_forgets_the_old_one(app):
 # ---- questions -------------------------------------------------------------------------------------------------------------
 def asked(app):
     answers = []
-    thread = threading.Thread(target=lambda: answers.append(app.stage.ask('Click "Send"?', "in Mail", lambda: False)))
+    thread = threading.Thread(target=lambda: answers.append(app.stage.ask(ASKED, lambda: False)))
     thread.start()
     until(lambda: app.bar.question)
     return thread, answers
@@ -385,6 +388,7 @@ def finish(thread):
                                                        ("use the other address", "no", 1)])
 def test_a_question_can_be_answered_in_words(app, words, answer, sent):
     thread, answers = asked(app)
+    until(app.bar.yes.isEnabled)
     app.send(words)
     finish(thread)
     assert answers == [answer]
@@ -713,7 +717,7 @@ def test_what_a_stopped_command_still_shows_is_dropped(app):
         app.stage.show(Mark("circle", Rect(10, 10, 50, 20)))
         app.stage.say("old words", True)
         app.stage.doing("Clicking Send")
-        answers.append(app.stage.ask('Click "Send"?', "in Mail", lambda: False))
+        answers.append(app.stage.ask(ASKED, lambda: False))
 
     app.stop()
     app.send("Two")
@@ -1155,3 +1159,86 @@ def test_the_place_of_the_bar_is_kept(app):
     assert again.bar.places == app.bar.places
     again.tray.hide()
     again.bar.hide()
+
+
+# ---- answering a review ----------------------------------------------------------------------------------------------------
+def spoken(app, words):
+    app.ear.words = words
+    app.talk()
+    app.talk()
+
+
+def test_words_from_before_a_question_do_not_answer_it(app):
+    app.ear.words = "yes"
+    app.talk()
+    until(lambda: app.ear.on)
+    thread, answers = asked(app)
+    until(app.bar.yes.isEnabled)
+    app.talk()
+    until(lambda: "before this question" in app.bar.hint.text())
+    assert not answers
+    assert app.bar.question
+    spoken(app, "yes")
+    finish(thread)
+    assert answers == ["yes"]
+    assert not app.freehand.sent
+
+
+@pytest.mark.parametrize("words", ["okay", "Sure.", "yeah"])
+def test_an_unclear_word_that_was_heard_is_no_yes(app, words):
+    thread, answers = asked(app)
+    until(app.bar.yes.isEnabled)
+    spoken(app, words)
+    until(lambda: "say yes or no" in app.bar.hint.text())
+    assert not answers
+    spoken(app, "no")
+    finish(thread)
+    assert answers == ["no"]
+
+
+def test_a_written_yes_does_not_count_before_it_can_be_clicked(app):
+    thread, answers = asked(app)
+    app.send("yes")
+    assert "only just appeared" in app.bar.hint.text()
+    assert not answers
+    app.stop()
+    finish(thread)
+    assert answers == ["no"]
+
+
+def test_what_could_not_be_read_has_to_be_checked_by_the_person(app):
+    answers = []
+    review = Review("send", "Click Send", "Mail", (Fact("Who gets it", "Not readable", False),), check="I have checked it")
+    thread = threading.Thread(target=lambda: answers.append(app.stage.ask(review, lambda: False)))
+    thread.start()
+    until(lambda: app.bar.question and app.bar._answerable)
+    assert not app.bar.yes.isEnabled()
+    for answer in (lambda: app.send("yes"), lambda: spoken(app, "yes")):
+        app.bar.hint.setText("")
+        answer()
+        until(lambda: "Tick the box" in app.bar.hint.text())
+    assert not answers
+    app.bar.check.click()
+    app.bar.yes.click()
+    finish(thread)
+    assert answers == ["yes"]
+
+
+def test_editing_first_gives_the_person_control(app):
+    thread, answers = asked(app)
+    app.bar.edit.click()
+    finish(thread)
+    assert answers == ["edit"]
+    assert app.bar.state == "paused"
+    assert app.bar.doing.text() == "You have control"
+
+
+def test_a_question_is_read_aloud_without_its_details(app):
+    app.settings["speak"] = True
+    thread, _ = asked(app)
+    said = " ".join(app.mouth.lines)
+    assert "Send this?" in said
+    assert "Ana" not in said
+    assert "Mail" not in said
+    app.stop()
+    finish(thread)

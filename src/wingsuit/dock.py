@@ -28,7 +28,10 @@ def corner(area: Rect, w: int, h: int, place: Place) -> tuple[int, int]:
     """The upper left corner, moved as far as needed to be in the work area."""
     x = area.x + round(place.x * area.w) - w // 2
     y = area.y + place.away if place.top else area.bottom - place.away - h
-    return (max(area.x + GAP, min(x, area.right - GAP - w)), max(area.y + GAP, min(y, area.bottom - GAP - h)))
+    least, most = area.y + GAP, area.bottom - GAP - h
+    # When it is too high for the monitor, the edge that it holds on to stays in view: Stop is there.
+    y = max(least, min(y, most)) if place.top else min(most, max(y, least))
+    return max(area.x + GAP, min(x, area.right - GAP - w)), y
 
 
 def placed(area: Rect, body: Rect) -> Place:

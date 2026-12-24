@@ -6,9 +6,13 @@ theme.current() while painting, so a change of the theme shows at once.
 
 from __future__ import annotations
 
-from PySide6.QtCore import QRectF, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QAccessible, QAccessibleAnnouncementEvent, QAction, QColor, QPainter, QPen
+import re
+
+from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QAccessible, QAccessibleAnnouncementEvent, QAction, QColor, QPainter, QPaintEvent, QPen
 from PySide6.QtWidgets import (
+    QCheckBox,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QMenu,
@@ -120,6 +124,71 @@ class IconButton(Button):
             p.drawEllipse(QRectF(self.rect()).center(), size / 2, size / 2)
             p.end()
         super().paintEvent(e)
+
+
+class Check(QCheckBox):
+    """Drawn here, because the Windows style ticks in the system's accent colour whatever the style sheet says."""
+
+    def paintEvent(self, _: QPaintEvent) -> None:
+        t, on = theme.current(), self.isChecked()
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        box = QRectF(4.5, (self.height() - 17) / 2, 17, 17)
+        if self.hasFocus():
+            p.setPen(QPen(QColor(t.focus), 2))
+            p.drawRoundedRect(box.adjusted(-3.5, -3.5, 3.5, 3.5), 8, 8)
+        p.setPen(QPen(QColor(t.accent if on else t.edge), 1.2))
+        p.setBrush(QColor(t.accent if on else t.raised))
+        p.drawRoundedRect(box, 4.5, 4.5)
+        if on:
+            p.setPen(QPen(QColor(t.on_accent), 2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap,
+                          Qt.PenJoinStyle.RoundJoin))
+            x, y = box.x(), box.y()
+            p.drawPolyline([QPointF(x + 4.4, y + 8.8), QPointF(x + 7.3, y + 11.7), QPointF(x + 12.8, y + 5.6)])
+        p.setPen(QColor(t.ink))
+        p.drawText(self.rect().adjusted(30, 0, 0, 0), Qt.AlignmentFlag.AlignVCenter, self.text())
+        p.end()
+
+
+def breakable(text: str) -> str:
+    """With places to break in long words: the end of an address that is cut off could be the part that matters."""
+    return re.sub(r"\S{21,}", lambda long: re.sub(r"(\S{16})(?=\S)", "\\1\u200b", long[0]), text)
+
+
+class Facts(QWidget):
+    """Names and what is known of each. What is not known is said in words, and not only by its colour."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.grid = QGridLayout(self)
+        self.grid.setContentsMargins(0, 4, 0, 4)
+        self.grid.setHorizontalSpacing(12)
+        self.grid.setVerticalSpacing(4)
+        self.grid.setColumnStretch(1, 1)
+        self.labels: list[QLabel] = []
+        self._names = 112
+
+    def narrow(self, narrow: bool) -> None:
+        self._names = 72 if narrow else 112
+        for label in self.labels[::2]:
+            label.setFixedWidth(self._names)
+
+    def tell(self, rows: list[tuple[str, str, bool]]) -> None:
+        for label in self.labels:
+            self.grid.removeWidget(label)
+            label.hide()
+            label.deleteLater()
+        self.labels = []
+        for i, (name, value, known) in enumerate(rows):
+            for column, (text, look) in enumerate(((name, "fact"), (value, "value" if known else "unknown"))):
+                label = QLabel(breakable(text), objectName=look)
+                label.setTextFormat(Qt.TextFormat.PlainText)  # it comes from the screen
+                label.setWordWrap(True)
+                if column == 0:
+                    label.setFixedWidth(self._names)
+                self.grid.addWidget(label, i, column, Qt.AlignmentFlag.AlignTop)
+                label.show()
+                self.labels.append(label)
 
 
 class Chip(Button):

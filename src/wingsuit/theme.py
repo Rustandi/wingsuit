@@ -161,6 +161,10 @@ def style(t: Theme) -> str:
         selection-color: {t.on_accent}; }}
     QLabel#heard, QLabel#detail, QLabel#hint, QLabel#steps {{ color: {t.muted}; font-size: 13px; }}
     QLabel#doing {{ font-weight: 600; }}
+    QLabel#fact, QLabel#claim {{ color: {t.muted}; font-size: 13px; }}
+    QLabel#value {{ font-weight: 600; }}
+    QScrollArea#facts, QScrollArea#facts > QWidget > QWidget {{ background: transparent; border: 0; }}
+    QLabel#unknown, QLabel#ask {{ color: {t.waiting}; font-weight: 600; }}
     QLabel#note, QLabel#keys {{ color: {t.muted}; font-size: 12px; }}
     QLabel#question {{ font-size: 18px; font-weight: 600; }}
     QFrame#card {{ background: {t.raised}; border: 1px solid {t.accent}; border-radius: 16px; }}

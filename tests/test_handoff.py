@@ -263,7 +263,7 @@ def test_a_correction_reaches_the_model_during_a_pause(rig, desk, form):
 @pytest.mark.parametrize("hold", ["pause", "take_over"])
 @pytest.mark.parametrize("answer", ["yes", "late"])  # late: the bar withdraws the question
 def test_an_answer_does_not_survive_a_pause(rig, desk, form, hold, answer):
-    def ask(question, detail, halted):
+    def ask(review, halted):
         assert rig.engine.handoff.state is State.REVIEWING
         getattr(rig.engine, hold)()
         assert halted()
