@@ -51,6 +51,13 @@ shell can still do whatever your account can.
 
 The bar follows Windows: light or dark, its contrast themes, and **Animation effects** when you have turned them off.
 
+The first line of the bar says how things stand: the window it would work in, what it does now, whose turn it is, or what
+went wrong. **Show steps** lists its latest actions, without what was typed. "Finished" means that the model has ended its
+turn, not that Wingsuit checked the result. A new conversation, the model and Settings are in the **⋯** menu.
+
+Drag the bar where you like; it remembers that for each monitor. It moves aside when it covers what is going to be clicked,
+and is back in its place the next time it opens.
+
 Model, effort, mouse speed, voice and your own instructions are in Settings.
 
 After `wingsuit setup` you can also ask in any Freehand conversation, in the terminal or its window: "open Paint and draw
@@ -104,7 +111,8 @@ As of 23 December 2026, from OpenAI's documentation and the source code of
 
 - It is slower than Skydive. Each step takes the model about 1 to 4 seconds, and the first one after you stopped it or
   wrote something in between takes 7 to 10.
-- Its conversations are not in Freehand's sidebar. The ↗ button in the bar opens the current one in Freehand's window.
+- Its conversations are not in Freehand's sidebar. **See every step in Freehand** in the bar's **⋯** menu opens the
+  current one in Freehand's window.
 - A new conversation begins with one short call to your model before you have said anything, so that your first message is
   answered sooner.
 - Asking first goes by the names of buttons and keys. It is a seat belt, not a lock: a button with an unusual name gets
@@ -162,7 +170,8 @@ The tests in `tests/test_live.py` are skipped there, with the reason "uses the r
 any other skip or failure is not.
 
 Colours are in `wingsuit.theme` and buttons in `wingsuit.controls`. To see all of them, light, dark and with a contrast theme,
-run `uv run python tests/gallery.py controls.png`; it paints [this picture](docs/design/controls.png) and opens no window.
+run `uv run python tests/gallery.py controls.png bars.png`; it paints [these](docs/design/controls.png)
+[pictures](docs/design/bars.png) and opens no window.
 
 To use your changes in the installed command, run `wingsuit quit` and then `uv tool install --reinstall ".[voice]"`.
 

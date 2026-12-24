@@ -11,6 +11,7 @@ import re
 import sys
 import threading
 import time
+from collections import deque
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import wait as wait_for
@@ -23,7 +24,7 @@ from PySide6.QtCore import QObject, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
-from wingsuit import callers, cli, config, link, theme, win32
+from wingsuit import callers, cli, config, dock, link, theme, win32
 from wingsuit.bar import Bar, Question
 from wingsuit.config import SHORTCUTS
 from wingsuit.engine import STOPPED, Engine, Mark, Reply
@@ -36,6 +37,7 @@ from wingsuit.watch import Watcher
 from wingsuit.win32 import Rect
 
 ASK_S = 90
+STEPS_KEPT = 20
 TAP_MS = 170  # shorter than this, the shortcut opens the bar; longer, it is for talking
 QUIET_AFTER_MS = 9000
 YES = re.compile(r"(yes|yep|yeah|ok|okay|sure|go ahead|do it|send it|ya|iya|boleh|oui|ja|sí|si)[.! ]*", re.IGNORECASE)
@@ -67,6 +69,8 @@ class Stage(QObject):
     cleared = Signal(int)
     spoke = Signal(str, bool, int)
     did = Signal(str, int)
+    stepped = Signal(str, str, int)
+    guided = Signal(str, int)
     handed = Signal(bool, int)
     paused = Signal()
     in_the_way = Signal(object, object, int)
@@ -93,6 +97,12 @@ class Stage(QObject):
 
     def person(self, busy: bool) -> None:
         self.handed.emit(busy, self.began())
+
+    def step(self, text: str, owner: str) -> None:
+        self.stepped.emit(text, owner, self.began())
+
+    def guiding(self, text: str) -> None:
+        self.guided.emit(text, self.began())
 
     def held(self) -> None:
         self.paused.emit()
@@ -158,12 +168,17 @@ class App(QObject):
         self.take: Take | None = None  # the latest, until its words are here
         self.held: Take | None = None  # the one that ends when the shortcut is let go
         self.answer_so_far, self.new_text = "", True
+        self.troubled = False  # the turn has ended without an answer
+        self.offline = False
+        self.steps: deque[str] = deque(maxlen=STEPS_KEPT)  # the latest actions of one conversation
+        self.step_count, self.steps_of = 0, ""
         self.last_visit = 0.0
         self.settings_window: Any = None
         self._connect()
         self.watcher.start()
         self.watcher.ready.wait(3)
         self.bar.recordable = self.settings["recordable"]
+        self.bar.places = dock.read(self.settings["places"])
         self.describe()
         notes = []
         if self.watcher.problem:
@@ -192,7 +207,10 @@ class App(QObject):
         stage.in_the_way.connect(self.unless_stopped(lambda rect, moved: (bar.dodge(rect), moved.set())))
         stage.asked.connect(lambda question, stops: self.ask(question) if stops == self.engine.stops
                             else question.settle("late"))
+        stage.stepped.connect(self.unless_stopped(self.on_step))
+        stage.guided.connect(self.unless_stopped(self.guide))
         stage.dropped.connect(bar.withdraw)
+        bar.moved.connect(self.keep_places)
         stage.paused.connect(self.show_held)
         bar.paused.connect(self.pause)
         bar.took.connect(self.take_over)
@@ -220,7 +238,7 @@ class App(QObject):
         self.quiet = QTimer(self, singleShot=True, interval=QUIET_AFTER_MS)
         self.quiet.timeout.connect(self.leave)
         front = QTimer(self, interval=150)
-        front.timeout.connect(self.engine.note_front)
+        front.timeout.connect(self.look_front)
         front.start()
 
         self.tray = QSystemTrayIcon(theme.logo_icon(), self)
@@ -292,8 +310,41 @@ class App(QObject):
     def describe(self) -> None:
         self.bar.describe(self.settings["mode"], self.settings["scope"], self.settings["model"], self.settings["effort"], self.watcher.hotkey)
 
-    def open(self) -> None:
+    def look_front(self) -> None:
         self.engine.note_front()
+        if self.bar.isVisible():
+            self.bar.aim(self.engine.target())
+
+    def keep_places(self) -> None:
+        self.settings["places"] = dock.write(self.bar.places)
+        with contextlib.suppress(OSError):
+            config.save(self.settings)
+
+    def on_step(self, text: str, owner: str) -> None:
+        if owner != self.steps_of:
+            self.forget_steps()
+            self.steps_of = owner
+        self.steps.append(text)
+        self.step_count += 1
+        self.bar.list_steps(list(self.steps), self.step_count)
+
+    def forget_steps(self) -> None:
+        self.steps.clear()
+        self.step_count, self.steps_of = 0, ""
+        self.bar.list_steps([], 0)
+
+    def outside(self) -> bool:
+        """Whether a conversation outside the bar uses the screen."""
+        lease = self.engine.leases.current()
+        return bool(lease) and lease.kind != "bar"
+
+    def guide(self, text: str) -> None:
+        if not self.show_held():
+            self.bar.guiding(text, self.outside())
+
+    def open(self) -> None:
+        self.engine.note_front()  # before the bar itself is in front
+        self.bar.aim(self.engine.target())
         self.bar.open()
         self.warm()
 
@@ -312,7 +363,7 @@ class App(QObject):
     def work(self, text: str) -> None:
         """What it does now, unless the person has control: the model may go on thinking then, and that is not news."""
         if not self.show_held():
-            self.bar.working(text)
+            self.bar.working(text, self.outside())
 
     def show_held(self) -> bool:
         """Goes by how things are now, so it does not matter how late it is called."""
@@ -320,12 +371,13 @@ class App(QObject):
         if not self.engine.handoff.held:
             return False
         if view.state is State.TAKEN:
-            text = "You have control. Resume when you are done."
+            text = "You have control"
         elif view.asked:
-            text = "Paused. Nothing is clicked or typed."
+            text = "Paused"
         else:
-            text = "Paused, as you used the mouse or keyboard."
-        self.bar.held(f"Another conversation: {text}" if view.owner in ("session", "terminal") else text)
+            text = "Paused, as you used the mouse"
+        self.bar.held(text, "Another conversation" if view.owner in ("session", "terminal") else
+                      "The model is still working" if self.busy else "Its task has ended")
         return True
 
     def doing(self, text: str) -> None:
@@ -336,6 +388,10 @@ class App(QObject):
         elif self.busy:
             self.work("Thinking")
         else:
+            if self.outside():
+                self.work("Waiting for its next step")
+            elif self.bar.state in ("running", "guiding"):
+                self.bar.rest()
             self.quiet.start()
 
     def ask(self, question: Question) -> None:
@@ -366,6 +422,7 @@ class App(QObject):
         self.turn = self.engine.stops
         self.engine.resume()
         self.overlay.clear()
+        self.forget_steps()
         self.bar.heard.hide()
         self.bar.reply("")
         self.bar.rest()
@@ -386,6 +443,8 @@ class App(QObject):
         self.bar.said(words)
         self.work("Thinking" if self.freehand.session else "Starting")
         if not steering:
+            self.forget_steps()
+            self.troubled = self.offline = False
             self.answer_so_far = ""
             self.overlay.clear()
         if self.bar.isActiveWindow() and self.engine.last_front:
@@ -450,7 +509,7 @@ class App(QObject):
         self.turn = stops
         self.busy = self.live = False
         if not self.show_held():
-            self.bar.rest()
+            self.bar.trouble("Your message was not sent")
         self.bar.reply(why)
         self.bar.give_back(words)
         self.bar.open(focus=False)
@@ -477,6 +536,13 @@ class App(QObject):
         match event["type"]:
             case "hello" if over:
                 self.finished()  # it ended while the connection was down
+            case "hello" if self.offline:
+                self.offline = False
+                self.work("Going on")
+            case "offline":
+                self.offline = True
+                if not self.show_held():
+                    self.bar.trouble("Freehand cannot be reached", "Trying again. Its task may still go on", active=True)
             case "model_call":
                 self.new_text = True
                 self.work("Thinking")
@@ -489,6 +555,7 @@ class App(QObject):
             case "retry":
                 self.work("The model service is busy. Trying again")
             case "turn_end" if event.get("status") not in ("replied", "done", "interrupted"):
+                self.troubled = True
                 self.answer_so_far = f"Freehand could not finish: {event.get('summary') or event.get('status')}"
                 self.bar.reply(self.answer_so_far)
             case "idle":
@@ -498,8 +565,13 @@ class App(QObject):
         self.busy = self.live = False
         self.unread.clear()
         self.engine.leases.release(self.freehand.session, "Your last task has ended.")
-        if not self.show_held():
-            self.bar.rest()
+        if self.show_held():
+            pass
+        elif self.troubled:
+            self.bar.trouble("Freehand could not finish")
+        else:
+            self.bar.done()
+        self.troubled = self.offline = False
         self.bar.open(focus=False)
         if self.settings["speak"]:
             self.mouth.say(re.sub(r"[*_`#]|\(https?://\S+\)", "", self.answer_so_far))
@@ -547,7 +619,7 @@ class App(QObject):
         if self.bar.question:
             self.bar.reply_to_question("no")
         self.end_turn()
-        self.bar.halted("Stopped. Write what to do instead, or allow it to go on using the screen.")
+        self.bar.halted("Stopped", "Write what to do instead, or allow it again")
         self.bar.open(focus=False)
 
     def end_turn(self) -> None:

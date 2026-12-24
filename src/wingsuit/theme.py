@@ -54,6 +54,9 @@ SHAPES = {
     "alert": '<path d="M10 3l7.6 13.4H2.4z"/><path d="M10 8v4M10 14.2v.1"/>',
     "shield": '<path d="M10 2.6l6 2.2v4.6c0 3.8-2.5 6.6-6 8-3.5-1.4-6-4.2-6-8V4.8z"/>',
     "point": '<path d="M4.6 3.4l11.2 5.8-4.8 1.6-2 4.8z"/>',
+    "window": '<rect x="3" y="4" width="14" height="12" rx="2"/><path d="M3 7.6h14"/>',
+    "text": '<path d="M4 6h12M4 10h12M4 14h7"/>',
+    "more": '<path d="M5 10v.1M10 10v.1M15 10v.1" stroke-width="2.4"/>',
     "down": '<path d="M6 8l4 4 4-4"/>',
 }
 
@@ -156,7 +159,9 @@ def style(t: Theme) -> str:
         selection-color: {t.on_accent}; }}
     QTextBrowser#reply {{ background: transparent; border: 0; font-size: 15px; selection-background-color: {t.accent};
         selection-color: {t.on_accent}; }}
-    QLabel#heard, QLabel#doing, QLabel#detail, QLabel#hint {{ color: {t.muted}; font-size: 13px; }}
+    QLabel#heard, QLabel#detail, QLabel#hint, QLabel#steps {{ color: {t.muted}; font-size: 13px; }}
+    QLabel#doing {{ font-weight: 600; }}
+    QLabel#note, QLabel#keys {{ color: {t.muted}; font-size: 12px; }}
     QLabel#question {{ font-size: 18px; font-weight: 600; }}
     QFrame#card {{ background: {t.raised}; border: 1px solid {t.accent}; border-radius: 16px; }}
     QPushButton {{ background: transparent; border: 0; border-radius: 8px; padding: 8px 12px; }}
@@ -170,7 +175,7 @@ def style(t: Theme) -> str:
     QPushButton#quiet:disabled {{ border: 1px dashed {t.edge}; }}
     QPushButton#chip {{ color: {t.muted}; font-size: 12px; padding: 4px 8px; }}
     QPushButton#chip:hover {{ color: {t.ink}; }}
-    QPushButton#chip::menu-indicator {{ image: none; width: 0; }}
+    QPushButton#chip::menu-indicator, QPushButton#icon::menu-indicator {{ image: none; width: 0; }}
     QMenu {{ background: {t.back}; border: 1px solid {t.edge}; padding: 4px; }}
     QMenu::item {{ padding: 8px 16px; border-radius: 8px; }}
     QMenu::item:selected {{ background: {t.accent if t.plain else t.raised}; color: {t.on_accent if t.plain else t.ink}; }}

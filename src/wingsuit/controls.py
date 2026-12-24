@@ -7,7 +7,7 @@ theme.current() while painting, so a change of the theme shows at once.
 from __future__ import annotations
 
 from PySide6.QtCore import QRectF, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QAction, QColor, QPainter, QPen
+from PySide6.QtGui import QAccessible, QAccessibleAnnouncementEvent, QAction, QColor, QPainter, QPen
 from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QStyle,
     QStyleOptionButton,
     QStylePainter,
+    QVBoxLayout,
     QWidget,
 )
 
@@ -25,15 +26,23 @@ from wingsuit import theme, win32
 TARGET = 32  # the least height and width of something to press
 # For each state: the shape, the colour's role in the theme, and what a screen reader says. Never the colour alone.
 STATES = {
+    "ready": ("window", "muted", "Ready"),
     "running": ("", "running", "Working"),
     "guiding": ("point", "accent", "Showing you"),
     "listening": ("mic", "accent", "Listening"),
+    "transcribing": ("text", "accent", "Writing down"),
     "waiting": ("shield", "waiting", "Waiting for you"),
     "paused": ("pause", "waiting", "Paused"),
     "stopped": ("stop", "stop", "Stopped"),
     "problem": ("alert", "stop", "Problem"),
     "done": ("check", "success", "Done"),
 }
+
+
+def announce(widget: QWidget, words: str) -> None:
+    """Have a screen reader say it, when one runs."""
+    if QAccessible.isActive():
+        QAccessible.updateAccessibility(QAccessibleAnnouncementEvent(widget, words))
 
 
 def ring(widget: QWidget, area: QRectF, radius: float = 8) -> None:
@@ -184,7 +193,7 @@ class Sign(QWidget):
 
 
 class Status(QWidget):
-    """How things stand: a shape and one line of words."""
+    """How things stand: a shape, one line of words, and under it what else matters."""
 
     def __init__(self) -> None:
         super().__init__()
@@ -192,17 +201,27 @@ class Status(QWidget):
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(8)
         self.state = ""
-        self.spinner, self.sign, self.words = Spinner(), Sign(), Elided("doing")
-        for part, stretch in ((self.spinner, 0), (self.sign, 0), (self.words, 1)):
-            row.addWidget(part, stretch)
+        self.spinner, self.sign, self.words, self.note = Spinner(), Sign(), Elided("doing"), Elided("note")
+        lines = QVBoxLayout()
+        lines.setSpacing(0)
+        lines.addWidget(self.words)
+        lines.addWidget(self.note)
+        row.addWidget(self.spinner)
+        row.addWidget(self.sign)
+        row.addLayout(lines, 1)
         self.tell("running", "")
 
-    def tell(self, state: str, words: str) -> None:
-        name = STATES[state][2]
+    def tell(self, state: str, words: str, note: str = "") -> None:
+        name, before = STATES[state][2], self.state
         self.state = self.sign.state = state
         self.spinner.setVisible(state == "running")
         self.sign.setVisible(state != "running")
         self.sign.update()
         self.words.setText(words)
-        self.words.setToolTip(words)  # it may not all fit
-        self.setAccessibleName(f"{name}: {words}")
+        self.note.setText(note)
+        self.note.setVisible(bool(note))
+        for part in (self.words, self.note):
+            part.setToolTip(part.text())  # it may not all fit
+        self.setAccessibleName(f"{name}: {words}" + (f". {note}" if note else ""))
+        if before and before != state:  # once for each change, and not for every action or second
+            announce(self, self.accessibleName())

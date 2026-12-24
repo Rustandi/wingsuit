@@ -170,6 +170,8 @@ class Stage(Protocol):
     def say(self, text: str, aloud: bool) -> None: ...
     def doing(self, text: str) -> None: ...
     def person(self, busy: bool) -> None: ...
+    def step(self, text: str, owner: str) -> None: ...  # an action was carried out; whether it worked is not known
+    def guiding(self, text: str) -> None: ...  # it waits for the person to click there
     def held(self) -> None: ...  # it paused by itself, because the person used the mouse or keyboard
     def typing(self) -> bool: ...  # the person is writing or saying a message to Wingsuit
     def make_way(self, rect: Rect) -> None: ...
@@ -263,6 +265,7 @@ def commands() -> Parser:
 
 PARSER = commands()
 DRAWING = {"point", "circle", "box", "spotlight", "arrow", "write", "draw"}
+STEPS = {"click", "type", "key", "scroll", "drag", "open", "focus"}  # what the person finds in the list of steps
 AT_ONCE = {"clear", "say", "status", "windows"}  # never wait for a command that is still running
 
 
@@ -297,6 +300,22 @@ def matches(found: list[Control], text: str) -> list[Control]:
     if 1 in ranked and 0 not in ranked and 2 in ranked:
         return ranked[2]  # the text beside a field has its exact name; the thing to press says a little more
     return ranked[min(ranked)] if ranked else []
+
+
+def step_of(a: argparse.Namespace, did: str) -> str:
+    """What was done, for the person's list: without what was typed, and without addresses, which can hold secrets."""
+    if a.command == "click" and POINT.fullmatch(" ".join(a.target).strip()):
+        return "Clicked a point in the picture"
+    if a.command == "key" and any(re.fullmatch(r"(?:shift\+)?.", k, re.IGNORECASE) for k in a.keys):
+        return f"Pressed {len(a.keys) * max(1, a.times)} keys"  # one by one they could spell a word
+    if a.command == "drag":
+        return "Dragged something"
+    if a.command == "open":
+        name = " ".join(a.name).strip().strip('"')
+        if re.match(r"(?:[a-z][a-z0-9+.-]+:(?!\\)|www\.)", name, re.IGNORECASE):
+            return "Opened an address"
+        return f"Opened {shorten(PureWindowsPath(name).name or name, 60)}"
+    return shorten(did.split("\n")[0].rstrip("."), 90)
 
 
 class Engine:
@@ -623,6 +642,13 @@ class Engine:
         hwnd = win32.foreground()
         if hwnd and win32.pid_of(hwnd) != os.getpid():
             self.last_front = win32.root(hwnd)
+
+    def target(self) -> str:
+        """The window that it would work in, for the person's own eyes."""
+        w = win32.window(self.last_front)
+        if w is None:
+            return ""
+        return "Private window" if self.is_private(w) else shorten(w.title or w.exe, 80)
 
     def front(self) -> Window:
         self.insist(self.policy.against_seeing())
@@ -977,6 +1003,8 @@ class Engine:
             self.insist(self.policy.against_seeing())
         began = time.monotonic()
         did = (self.drawing if args.command in DRAWING else getattr(self, f"do_{args.command}"))(client, args)
+        if args.command in STEPS and isinstance(did, str):
+            self.stage.step(step_of(args, did), self._who)
         if args.command not in AT_ONCE:
             self.hand_back(did.text if isinstance(did, Reply) else did)
         if isinstance(did, Reply):
@@ -1595,6 +1623,8 @@ class Engine:
             if not a.wait:
                 return Reply(f'Drawn at "{spot.label}".')
             self._run.settled = False  # it asks for their click
+            self.handoff.work(State.RUNNING)
+            self.stage.guiding(f'Your turn: click "{shorten(spot.label, 60)}"')
             if self.clicked(spot, rect, min(a.wait, 110)):
                 self.stage.clear()
                 return self.aftermath(client, f'The person clicked "{spot.label}".')
