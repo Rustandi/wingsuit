@@ -200,6 +200,50 @@ def test_it_waits_while_the_person_moves_the_mouse(live):
     live.until("name", text=text)
 
 
+# ---- an app that does not respond ----------------------------------------------------------------------------------------------
+HANGS = """
+import time, tkinter as tk
+root = tk.Tk(); root.title("Freeze trial"); root.geometry("500x300+300+300")
+tk.Entry(root).pack(pady=60)
+def rest(seconds):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end: root.update(); time.sleep(0.02)
+rest(1); time.sleep(9); rest(6)
+"""
+
+
+def test_what_stands_in_for_an_app_that_hangs(live):
+    process, began = subprocess.Popen([sys.executable, "-c", HANGS]), time.monotonic()
+
+    def front(frozen: bool, seconds: float) -> win32.Window:
+        end = time.monotonic() + seconds
+        while True:
+            w = win32.window(win32.foreground())
+            if w and w.title.startswith("Freeze trial") and w.frozen is frozen:
+                return w
+            if live.watcher.last_input > began:
+                pytest.skip("the person used the computer meanwhile")
+            assert time.monotonic() < end, "it did not come to the front"  # not what did: that is the person's own
+            time.sleep(0.05)
+
+    def run(*argv: str) -> str:
+        return live.engine.run(list(argv), "live").text
+
+    try:
+        real = front(False, 5)
+        assert "does not respond" not in run("look")
+        ghost = front(True, 12)
+        assert ghost.exe == real.exe and win32.stands_for(ghost.hwnd) == real.hwnd  # what is private goes by the app
+        assert [w.hwnd for w in win32.windows() if "Freeze trial" in w.title] == [ghost.hwnd]
+        assert "does not respond" in run("type", "lost") and "does not respond" in run("look")
+        front(False, 8)
+        assert run("type", "kept").startswith("Typed 4 characters")
+    finally:
+        process.kill()
+        process.wait()
+        live.engine.run(["focus", "Wingsuit test window"], "live")
+
+
 def test_esc_twice_stops_it(live):
     def esc():
         time.sleep(0.4)
@@ -248,8 +292,16 @@ class Page(Live):
         self.process = subprocess.Popen([str(EDGE), f"--user-data-dir={folder / 'profile'}", "--no-first-run",
                                          "--no-default-browser-check", "--disable-sync", "--window-size=900,760",
                                          f"--app=http://127.0.0.1:{self.server.server_port}/"])
-        self.until("ready", seconds=30)
-        self.hwnd = next(w.hwnd for w in win32.windows() if w.title.startswith("Wingsuit test page"))
+        try:
+            self.until("ready", seconds=30)
+            end, self.hwnd = time.monotonic() + 10, 0
+            while not self.hwnd:  # the page is ready a moment before its window has a name
+                self.hwnd = next((w.hwnd for w in win32.windows() if w.title.startswith("Wingsuit test page")), 0)
+                assert time.monotonic() < end, "the window of the page has not come"
+                time.sleep(0.05)
+        except BaseException:
+            self.process.kill()
+            raise
 
     def events(self, kind: str) -> list[dict]:
         return [e for e in list(self.seen) if e["event"] == kind]

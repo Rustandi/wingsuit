@@ -7,20 +7,22 @@ import os
 import time
 from collections.abc import Callable
 from dataclasses import replace
+from pathlib import Path
 from typing import Any
 
 import pytest
 
-from wingsuit import capture, engine, win32
+from wingsuit import capture, engine, inputs, win32
 from wingsuit.capture import Picture
 from wingsuit.config import DEFAULTS
 from wingsuit.engine import Engine, Mark, Reply
 from wingsuit.inputs import always
+from wingsuit.ocr import Label
 from wingsuit.uia import Control
 from wingsuit.win32 import Monitor, Rect, Window
 
 SCREEN = Rect(0, 0, 1920, 1080)
-TAKE = capture.take  # the real one
+TAKE, SHOT, WINDOW = capture.take, capture.shot, win32.window  # the real ones
 
 
 class Desk:
@@ -29,17 +31,24 @@ class Desk:
         self.controls: dict[int, list[Control]] = {}
         self.owners: dict[int, int] = {}
         self.popups: set[int] = set()  # windows without a title bar
+        self.hidden: set[int] = set()  # windows that exist and are not shown
         self.glass: set[int] = set()  # windows that what is behind them may shine through
         self.ghosts: set[int] = set()  # overlays that are looked and clicked through
         self.mute: set[int] = set()  # windows that do not say where their password fields are
         self.admin: set[int] = set()  # processes that run as administrator
         self.log: list[tuple[Any, ...]] = []  # what the hands did
+        self.real: dict[int, int] = {}  # by stand-in: the window that does not respond
+        self.hung: set[int] = set()  # windows that do not respond and have no stand-in yet
         self.typed = ""
+        self.shows: Callable[[str], str] | None = None  # what a field makes of what is typed, in an app that tells
+        self.kind = "Edit"  # of window that has the keyboard
         self.mouse = (0, 0)
         self.focus: Control | None = None
         self.on_click: dict[str, Callable[[], None]] = {}
         self.on_key: dict[str, Callable[[], None]] = {}
         self.pictures: list[dict[str, Any]] = []
+        self.drawn: list[tuple[int, str, Rect]] = []  # what only the pixels of a window say
+        self.shots: list[Rect] = []  # what Wingsuit read for itself
         self._ids = itertools.count(1)
 
     def window(self, title: str, exe: str = "app.exe", rect: Rect | None = None, pid: int = 0, owner: int = 0) -> Window:
@@ -56,6 +65,17 @@ class Desk:
         c = Control((w.hwnd, next(self._ids)), role, name, rect, w.hwnd, active=role != "text", **more)
         self.controls[w.hwnd].append(c)
         return c
+
+    def freeze(self, w: Window) -> Window:
+        """Its app hangs, and Windows shows a stand-in that has none of its controls."""
+        ghost = replace(w, hwnd=1000 + next(self._ids), title=f"{w.title} (Not Responding)", cls=win32.GHOST)
+        self.stack.insert(self.stack.index(self.find(w.hwnd)), ghost)
+        self.controls[ghost.hwnd], self.owners[ghost.hwnd], self.real[ghost.hwnd] = [], ghost.hwnd, w.hwnd
+        return ghost
+
+    def thaw(self, ghost: Window) -> None:
+        self.stack.remove(ghost)
+        del self.real[ghost.hwnd]
 
     def remove(self, c: Control) -> None:
         self.controls[c.hwnd] = [x for x in self.controls[c.hwnd] if x.key != c.key]
@@ -89,10 +109,11 @@ class Desk:
 
 class FakeReader:
     def __init__(self, desk: Desk) -> None:
-        self.desk = desk
+        self.desk, self.cut, self.failed = desk, False, set()
 
     def controls(self, hwnds: Any, everything: bool = False) -> list[Control]:
-        return [replace(c) for h in hwnds for c in self.desk.controls.get(h, []) if everything or not c.offscreen]
+        return [replace(c) for h in hwnds if h not in self.failed for c in self.desk.controls.get(h, [])
+                if everything or not c.offscreen]
 
     def _real(self, c: Control) -> Control | None:
         return next((x for x in self.desk.controls.get(c.hwnd, []) if x.key == c.key), None)
@@ -132,10 +153,15 @@ class FakeReader:
     def text(self, c: Control, limit: int) -> str:
         return c.value[:limit]
 
+    def before_caret(self, c: Control, count: int) -> str | None:
+        return None if self.desk.shows is None else self.desk.shows(self.desk.typed)[-count:]
+
 
 class FakeHands:
     def __init__(self, desk: Desk) -> None:
         self.desk, self.pace, self.written = desk, 1.0, 0
+        self.how: dict[str, Any] = {}  # the finer points of what it did last
+        self.down_at = 0.0
         self.gate: Callable[[], None] = lambda: None
         self.before_char: Callable[[int], None] = lambda n: None
         self.travel: Callable[[], None] = always  # what happens while the mouse is on its way
@@ -157,30 +183,33 @@ class FakeHands:
         self.desk.clicked(c)
 
     def drag(self, start: tuple[int, int], end: tuple[int, int], ready: Callable[[], None] = always,
-             landing: Callable[[], None] = always) -> None:
+             landing: Callable[[], None] = always, **how: Any) -> None:
         self.travel()
         ready()
         self.gate()
         self.carry()
         landing()
         self.desk.log.append(("drag", start, end))
+        self.how = how
 
-    def scroll(self, notches: int, sideways: bool = False, ready: Callable[[], None] = always) -> None:
+    def scroll(self, notches: int, sideways: bool = False, ready: Callable[[], None] = always, **how: Any) -> None:
         self.travel()
         ready()
         self.gate()
         self.desk.log.append(("scroll", notches, sideways))
+        self.how = how
 
-    def press(self, chord: str, ready: Callable[[], None] = always) -> None:
+    def press(self, chord: str, ready: Callable[[], None] = always, seconds: float = 0.0) -> None:
         self.travel()
         ready()
         self.gate()
         self.desk.log.append(("key", chord))
+        self.how = {"seconds": seconds}
         if chord in self.desk.on_key:
             self.desk.on_key[chord]()
 
-    def write(self, text: str, there: Callable[[], bool], newline: tuple[int, ...]) -> None:
-        self.written = 0
+    def write(self, text: str, there: Callable[[], bool], newline: tuple[int, ...], arrived: Any = None) -> None:
+        self.written, self.arrived = 0, arrived
         self.desk.log.append(("newline", newline))
         for ch in text:
             self.before_char(len(self.desk.typed))
@@ -202,6 +231,28 @@ class FakeWatcher:
 
     def idle_for(self) -> float:
         return time.monotonic() - self.last_input
+
+
+class FakeShot:
+    """The pixels of a part of the desktop. All that can be told from them is what is written there."""
+
+    def __init__(self, rect: Rect, labels: list[Label]) -> None:
+        self.size, self.labels = (rect.w, rect.h), labels
+
+    def tobytes(self) -> bytes:
+        return repr(self.labels).encode()
+
+
+class FakeEyes:
+    def __init__(self) -> None:
+        self.reads, self.missing = 0, ""
+
+    def problem(self) -> str:
+        return self.missing
+
+    def read(self, image: FakeShot, timeout: float = 4.0) -> list[Label]:
+        self.reads += 1
+        return getattr(image, "labels", [])  # there are none in a test that makes real pixels
 
 
 class FakeStage:
@@ -260,7 +311,8 @@ class Rig:
     def __init__(self, desk: Desk) -> None:
         self.desk, self.stage, self.watcher, self.hands = desk, FakeStage(), FakeWatcher(), FakeHands(desk)
         self.settings = {**DEFAULTS, "scope": "display", "idle_resume": True, "private": list(DEFAULTS["private"])}
-        self.engine = Engine(self.stage, self.watcher, self.settings, FakeReader(desk), self.hands, object())
+        self.eyes = FakeEyes()
+        self.engine = Engine(self.stage, self.watcher, self.settings, FakeReader(desk), self.hands, object(), self.eyes)
 
     def __call__(self, *argv: str, who: Any = "a") -> Reply:
         return self.engine.run(list(argv), who)
@@ -271,8 +323,16 @@ class Rig:
             self.engine.leases.end(lease, "It ended.")
 
 
+@pytest.fixture(autouse=True)
+def nothing_held(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Whoever runs the tests may be using the mouse and keyboard."""
+    if request.path.name not in ("test_live.py", "test_hands.py"):  # that has a keyboard of its own
+        monkeypatch.setattr(inputs, "held", lambda key: False)
+
+
 @pytest.fixture
-def desk(monkeypatch: pytest.MonkeyPatch) -> Desk:
+def desk(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Desk:
+    monkeypatch.setenv("WINGSUIT_HOME", str(tmp_path))  # the notes of whoever runs the tests are not part of them
     d = Desk()
 
     def take(rect: Rect, max_side: int = 1568, marks: Any = (), layers: Any = ()) -> Picture:
@@ -280,15 +340,33 @@ def desk(monkeypatch: pytest.MonkeyPatch) -> Desk:
         scale = min(1.0, max_side / max(rect.w, rect.h))
         return Picture(b"jpeg", (round(rect.w * scale), round(rect.h * scale)), rect)
 
+    def shot(rect: Rect, layers: Any = None) -> tuple[FakeShot, Rect]:
+        d.shots.append(rect)
+
+        def shown(at: tuple[int, int]) -> bool:
+            return layers is None or next((seen for part, seen in reversed(list(layers)) if part.holds(*at)), False)
+
+        labels = [Label(text, where._replace(x=where.x - rect.x, y=where.y - rect.y)) for hwnd, text, where in d.drawn
+                  if rect.holds(*where.center) and d.under(*where.center) == hwnd and shown(where.center)]
+        return FakeShot(rect, labels), rect
+
+    def real(*_: Any) -> None:
+        raise AssertionError("a test must not read the real screen")
+
     def mine(untitled: bool = False) -> list[Window]:
-        return [w for w in d.stack if w.pid != os.getpid() and (w.title or untitled)]
+        return [w for w in d.stack if w.pid != os.getpid() and (w.title or untitled) and w.hwnd not in d.hidden
+                and w.hwnd not in d.real.values()]
 
     for name, fake in {
         "foreground": lambda: d.stack[0].hwnd if d.stack else 0,
         "pid_of": lambda h: d.find(h).pid if d.find(h) else 0,
         "root": lambda h: h,
         "owner": lambda h: d.owners.get(h, h),
+        "stands_for": lambda h: d.real.get(h, h),
+        "hangs": lambda h: h in d.real or h in d.real.values() or h in d.hung,
         "is_popup": lambda h: h in d.popups,
+        "focus_class": lambda h: d.kind,
+        "shown": lambda h: d.find(h) is not None and h not in d.hidden,
         "see_through": lambda h: h in d.glass or h in d.ghosts,
         "click_through": lambda h: h in d.ghosts,
         "window": d.find,
@@ -304,10 +382,15 @@ def desk(monkeypatch: pytest.MonkeyPatch) -> Desk:
     }.items():
         monkeypatch.setattr(win32, name, fake)
     monkeypatch.setattr(capture, "settle", lambda *a, **k: True)
+    monkeypatch.setattr(capture, "stirs", lambda *a, **k: False)
     monkeypatch.setattr(capture, "take", take)
+    monkeypatch.setattr(capture, "shot", shot)
+    monkeypatch.setattr(capture, "reading", real)
     monkeypatch.setattr(engine, "modifiers_down", lambda: False)
     monkeypatch.setattr(engine, "RESUME_AFTER_S", 0.08)
     monkeypatch.setattr(engine, "DOUBLE_CLICK_S", 0.0)
+    monkeypatch.setattr(engine, "AT_FIRST_S", 0.0)
+    monkeypatch.setattr(engine, "APPEARS_S", 0.6)
     return d
 
 

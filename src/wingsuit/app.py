@@ -24,12 +24,14 @@ from PySide6.QtCore import QObject, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
-from wingsuit import callers, cli, config, dock, link, theme, win32
+from wingsuit import callers, cli, config, dock, instant, link, theme, win32
 from wingsuit.bar import Bar, Question
 from wingsuit.config import SHORTCUTS
 from wingsuit.engine import STOPPED, Engine, Mark, Reply
 from wingsuit.freehand import Freehand, FreehandError
 from wingsuit.handoff import State
+from wingsuit.instant import Instant
+from wingsuit.notes import BROWSERS
 from wingsuit.overlay import Overlay
 from wingsuit.policy import Policy
 from wingsuit.review import Review
@@ -39,6 +41,8 @@ from wingsuit.win32 import Rect
 
 ASK_S = 90
 STEPS_KEPT = 20
+BAR = "bar"  # stands for the conversation until there is one
+NOT_DONE = {"declined": "It was not done.", "no_answer": "It was not done: the question was not answered."}
 TAP_MS = 170  # shorter than this, the shortcut opens the bar; longer, it is for talking
 QUIET_AFTER_MS = 9000
 YES = re.compile(r"(yes|yep|yeah|ok|okay|sure|go ahead|do it|send it|ya|iya|boleh|oui|ja|sí|si)[.! ]*", re.IGNORECASE)
@@ -52,11 +56,29 @@ READY = ("This message only sets things up, and the person does not see it. Thei
 log = logging.getLogger("wingsuit")
 
 
-def first_message(settings: dict[str, Any]) -> str:
+def about(settings: dict[str, Any]) -> str:
+    """What the model is told before the person's first message: how to use Wingsuit, and who they are."""
     parts = [cli.guide()]
     if settings["instructions"]:
         parts.append(f"## About the person, in their words\n\n{settings['instructions']}")
-    return "\n\n".join([*parts, READY])
+    return "\n\n".join(parts)
+
+
+@dataclass
+class Untold:
+    words: str
+    ok: bool
+    came: str  # what came of it, which can name windows and buttons
+
+
+def earlier(untold: list[Untold], policy: Policy) -> str:
+    """What was done at once since the model was last here. It would wonder otherwise, and may be asked to undo it."""
+    if not untold:
+        return ""
+    lines = [f'- "{u.words}": {"" if u.ok else "failed. "}'
+             + (u.came if policy.sees and not policy.hides(u.came) else "").replace("\n", " ") for u in untold[-20:]]
+    return ("\n\n<done_before>\nThe person asked for this before, and Wingsuit tried it without you. Each line says what came "
+            "of it, as far as you may see that:\n" + "\n".join(lines) + "\n</done_before>")
 
 
 @dataclass(eq=False)
@@ -135,7 +157,8 @@ class Stage(QObject):
 class App(QObject):
     event = Signal(object, dict, int)  # the conversation, what happened in it, and which turn it belongs to
     pointer = Signal(int, int)
-    failed = Signal(int, str, str)  # the stops before it was written, the message that was not sent, and why
+    done_at_once = Signal(int, int, object, object)  # the stops before it, which one, what it became, and the reply
+    failed = Signal(int, str, str, bool)  # the stops before it, the message, why, and whether it may have arrived
     heard = Signal(object, str, str)  # the take, what was said, or what went wrong
     level = Signal(float)
     note = Signal(object, str)
@@ -160,9 +183,17 @@ class App(QObject):
         self.pool = ThreadPoolExecutor(4, "wingsuit-work")
         self.post = ThreadPoolExecutor(1, "wingsuit-post")  # messages, in the order they were written
         self.voice = ThreadPoolExecutor(1, "wingsuit-ear")  # in order too: start, then stop
-        self.starting: Future[str] | None = None
+        self.starting: Future[str] | None = None  # the conversation, made for its first message
+        self.reaching: Future[None] | None = None  # a look for Freehand's local service
         self.busy = False  # Freehand is working on what the person asked here
         self.live = False  # and has begun with it: anything earlier belongs to a turn that was stopped
+        self.again: tuple[Instant, int] | None = None  # what was done at once last, and the window that was in front then
+        self.untold: list[Untold] = []  # what was done at once, and the model does not know of yet
+        self.for_model = False  # while busy: a message for the model is among what is being done, so the next one steers
+        self.missed: list[str] = []  # what did not work of what was done at once, while there was more to do
+        self.nth = 0  # counts what is done at once, so that only the end of the last one ends the work
+        self.handed = -1  # the stops before what was to be done at once went to the model instead
+        self.beginning = threading.Lock()
         self.unread: list[str] = []  # sent while it worked, and not with the model yet
         self.engine.unread = lambda session: bool(self.unread) and session == self.freehand.session
         self.turn = 0  # the count of stops when Freehand's turn began: what an older turn says or does is ignored
@@ -232,6 +263,7 @@ class App(QObject):
         self.event.connect(self.on_event)
         self.pointer.connect(self.overlay.halo.follow)
         self.failed.connect(self.on_failed)
+        self.done_at_once.connect(self.on_done_at_once)
         self.heard.connect(self.on_heard)
         self.level.connect(bar.hear)
         self.note.connect(lambda take, state: bar.listen(state) if take is self.take else None)
@@ -410,12 +442,25 @@ class App(QObject):
         # The turn is read when the event comes in: by the time it is shown, another one may have begun.
         return Freehand(config.home() / "workspace", lambda who, event: self.event.emit(who, event, self.turn))
 
-    def warm(self) -> Future[str]:
-        """Have a conversation ready, so that the first message does not wait for one to start."""
-        if self.starting is None or (self.starting.done() and self.starting.exception()):
-            self.starting = self.pool.submit(self.freehand.start, first_message(self.settings), self.settings["model"],
-                                             self.settings["effort"])
-        return self.starting
+    def warm(self) -> None:
+        """See that Freehand's local service answers, so that the first message does not wait for it to start. No
+        conversation is made and no model is called: the person may close the bar again."""
+        if self.reaching is None or self.reaching.done():
+            self.reaching = self.pool.submit(self._reach, self.freehand)
+
+    def _reach(self, freehand: Freehand) -> None:
+        try:
+            freehand.connect()
+        except (FreehandError, OSError):  # it is tried again, and told, when there is a message
+            log.warning("Freehand's local service was not reached", exc_info=True)
+
+    def begin(self) -> Future[str]:
+        """The conversation that messages go to, made for the first of them."""
+        with self.beginning:
+            if self.starting is None or (self.starting.done() and self.starting.exception()):
+                self.starting = self.pool.submit(self.freehand.begin, about(self.settings), READY, self.settings["model"],
+                                                 self.settings["effort"])
+            return self.starting
 
     def new(self) -> None:
         old = self.freehand
@@ -425,6 +470,7 @@ class App(QObject):
             self.ending.append(old)
         self.end_turn()
         self.freehand, self.starting, self.named = self.conversation(), None, False
+        self.again, self.untold = None, []
         self.turn = self.engine.stops
         self.engine.resume()
         self.overlay.clear()
@@ -455,12 +501,14 @@ class App(QObject):
             return
         self.engine.resume()
         self.mouth.say("")
-        steering, self.busy = self.busy, True
+        steering, self.busy = self.busy and self.for_model, True
+        self.for_model = steering
         # A new task is a new wish. A correction of one that the person paused themselves waits with it for Resume.
         if not steering or not self.engine.handoff.view.asked:
             self.engine.give_back()
         self.bar.said(words)
-        self.work("Thinking" if self.freehand.session else "Starting")
+        quick = None if steering else self.plan(words)
+        self.work("At it" if quick else "Thinking" if self.freehand.session else "Starting")
         if not steering:
             self.forget_steps()
             self.troubled = self.offline = False
@@ -468,49 +516,122 @@ class App(QObject):
             self.overlay.clear()
         if self.bar.isActiveWindow() and self.engine.last_front:
             win32.activate(self.engine.last_front)
-        self.post.submit(self._send, self.freehand, self.warm(), words, steering, self.engine.stops)
+        if quick:
+            self.nth += 1
+            self.post.submit(self._do_at_once, self.freehand, words, quick, self.engine.stops, self.nth)
+        else:
+            self.again, self.for_model = None, True
+            self.post.submit(self._send, self.freehand, self.begin(), words, steering, self.engine.stops)
+
+    # ---- without a model ------------------------------------------------------------------------------------------------
+    def plan(self, words: str) -> Instant | None:
+        """What *words* ask for when no model is needed to tell. Only when it may act and see, and nothing else runs."""
+        policy = Policy.of(self.settings)
+        if not self.settings["at_once"] or policy.against_acting() or not policy.sees or not self.freehand.idle.is_set():
+            return None
+        last = self.again[0] if self.again and self.again[1] == self.engine.last_front else None
+        program = self.engine.program()
+        return instant.plan(words, program in BROWSERS, last, program in instant.TERMINALS)
+
+    def _do_at_once(self, freehand: Freehand, words: str, quick: Instant, stops: int, nth: int) -> None:
+        if stops != self.engine.stops:
+            return
+        if self.handed == stops and not freehand.idle.is_set():  # what came before this is with the model
+            self._send(freehand, self.begin(), words, True, stops)
+            return
+        who, untold = freehand.session or BAR, self.untold
+        try:
+            reply = self.engine.run(list(quick.argv), who, at_once=True)
+        except Exception as exc:
+            log.exception("Something was not done at once")
+            reply = Reply(f"Something went wrong in Wingsuit: {type(exc).__name__}: {exc}", ok=False)
+        self.engine.leases.release(who, "That is done.")
+        if freehand is not self.freehand:
+            return
+        unclear = not reply.ok and reply.reason == "unclear"  # nothing was tried, so the model gets it as it was written
+        if not unclear:
+            untold.append(Untold(words, reply.ok, reply.text))
+        self.done_at_once.emit(stops, nth, quick, reply)
+        if unclear and stops == self.engine.stops:  # here, so that it goes before what the person has written since
+            self.handed = stops
+            self._send(freehand, self.begin(), words, False, stops)
+
+    def on_done_at_once(self, stops: int, nth: int, quick: Instant, reply: Reply) -> None:
+        if stops != self.engine.stops:
+            return
+        self.again = None
+        if not reply.ok and reply.reason == "unclear":
+            self.for_model = True
+            self.work("Thinking" if self.freehand.session else "Starting")
+            return
+        self.engine.note_front()
+        came = NOT_DONE.get(reply.reason, reply.text)
+        if self.for_model or nth != self.nth:  # the person has written more since, and that is about to begin
+            if not (reply.ok or self.for_model):  # what goes to the model tells it, and that may answer or go on
+                self.missed.append(came)
+            return
+        if reply.ok:
+            self.again = (quick, self.engine.last_front)
+        self.troubled = bool(self.missed) or not reply.ok
+        self.answer_so_far = "\n\n".join([*self.missed, came])
+        self.bar.reply(self.answer_so_far)
+        self.finished("Not all of that worked" if self.missed else "That did not work")
 
     def _send(self, freehand: Freehand, starting: Future[str], words: str, steering: bool, stops: int) -> None:
+        posting = False  # from here a failure does not mean that nothing arrived
+        if self.handed == stops and not freehand.idle.is_set():
+            steering = True  # what was to be done at once is with the model, and this follows it
         try:
             self._wait(lambda s: wait_for([starting], s).done, 200, stops)
             if stops != self.engine.stops:
                 return
             session = starting.result(0)
-            text, pictures = words, []
+            text, pictures, untold = words, [], [] if steering else self.untold
             if not steering:
                 if ending := self.interrupting:  # arriving late, it would stop this message instead
                     self._wait(lambda s: ending.join(s) or not ending.is_alive(), 20, stops)
                 self._wait(freehand.idle.wait, 20, stops)  # a turn that was just stopped takes a moment to end
                 if stops != self.engine.stops:
                     return
+                told = len(untold)
+                text += earlier(untold, Policy.of(self.settings))
                 if Policy.of(self.settings).sees:
                     seen = Reply("", ok=False)
                     if Policy.of(self.settings).pictures():
                         seen = self.engine.run(["look", "--picture"], session)
                     if not seen.ok:  # no picture, for whatever reason: the list says less, and never more
                         seen = self.engine.run(["look"], session)
-                    text = f"{words}\n\n<screen>\n{seen.text}\n</screen>"
+                    text += f"\n\n<screen>\n{seen.text}\n</screen>"
                     pictures = [seen.picture.data] if seen.picture else []
             if stops != self.engine.stops:
                 return
             self.turn = stops
             if steering or not freehand.idle.is_set():  # then what was stopped still runs, and must read this first
                 self.unread.append(words)
+            posting = True
             if freehand.send(text, pictures) == "started":  # the turn it was meant for had just ended
                 self.was_read(words)
+            posting = False
+            if not steering:
+                del untold[:told]
+        except Exception as exc:
+            self.was_read(words)
+            if not isinstance(exc, FreehandError):
+                log.exception("A message was not sent")
+            if stops == self.engine.stops:
+                uncertain = posting and getattr(exc, "uncertain", True)
+                self.failed.emit(stops, words, str(exc) if isinstance(exc, FreehandError) else
+                                 f"Something went wrong in Wingsuit: {type(exc).__name__}: {exc}", uncertain)
+            return
+        try:  # the message has arrived: what fails now must not say that it was not sent
             if stops != self.engine.stops:
                 self.was_read(words)
                 freehand.interrupt()
             elif not self.named:
                 self.named = True
                 freehand.name(f"Wingsuit: {words[:80]}")
-        except Exception as exc:
-            self.was_read(words)
-            if not isinstance(exc, FreehandError):
-                log.exception("A message was not sent")
-            if stops == self.engine.stops:
-                self.failed.emit(stops, words, str(exc) if isinstance(exc, FreehandError) else
-                                 f"Something went wrong in Wingsuit: {type(exc).__name__}: {exc}")
+        except FreehandError:
+            log.warning("A message was sent, and what should follow it failed", exc_info=True)
 
     def _wait(self, done: Callable[[float], Any], seconds: float, stops: int) -> None:
         """Until *done*, but no longer than the message is still wanted."""
@@ -522,13 +643,18 @@ class App(QObject):
         with contextlib.suppress(ValueError):
             self.unread.remove(words)
 
-    def on_failed(self, stops: int, words: str, why: str) -> None:
+    def on_failed(self, stops: int, words: str, why: str, uncertain: bool = False) -> None:
         if stops != self.engine.stops:
             return
-        self.turn = stops
-        self.busy = self.live = False
+        self.turn, self.missed = stops, []
+        # A turn may run all the same, the one a follow-up was for or this message's: it must stay one that Stop ends.
+        running = not self.freehand.idle.is_set()
+        self.busy = self.live = self.for_model = running
         if not self.show_held():
-            self.bar.trouble("Your message was not sent")
+            self.bar.trouble("Your message may not have arrived" if uncertain else "Your message was not sent",
+                             active=running)
+        if uncertain:
+            why = f"{why}\n\nIt is not sent again by itself. Look in Freehand before you send it once more."
         self.bar.reply(why)
         self.bar.give_back(words)
         self.bar.open(focus=False)
@@ -546,7 +672,7 @@ class App(QObject):
         if event["type"] == "user" and not self.engine.halt.is_set():
             if not self.busy:  # it was written in Freehand's own window
                 self.bar.open(focus=False)
-            self.busy = self.live = True
+            self.busy = self.live = self.for_model = True
             if "queue_id" in event and self.unread:  # one that waited, and they arrive in order
                 self.unread.pop(0)
         if not (self.busy and self.live):
@@ -578,16 +704,21 @@ class App(QObject):
                 self.answer_so_far = f"Freehand could not finish: {event.get('summary') or event.get('status')}"
                 self.bar.reply(self.answer_so_far)
             case "idle":
+                if note := freehand.unlike(event.get("state") or {}):
+                    log.warning(note)
+                    self.answer_so_far = f"{self.answer_so_far}\n\n{note}".strip()
+                    self.bar.reply(self.answer_so_far)
                 self.finished()
 
-    def finished(self) -> None:
+    def finished(self, trouble: str = "Freehand could not finish") -> None:
         self.busy = self.live = False
         self.unread.clear()
         self.engine.leases.release(self.freehand.session, "Your last task has ended.")
+        self.missed = []
         if self.show_held():
             pass
         elif self.troubled:
-            self.bar.trouble("Freehand could not finish")
+            self.bar.trouble(trouble)
         else:
             self.bar.done()
         self.troubled = self.offline = False
@@ -661,6 +792,7 @@ class App(QObject):
             self.interrupting.start()
         self.busy = self.live = False
         self.unread.clear()
+        self.missed = []
 
     def _interrupt(self, freehand: Freehand, before: threading.Thread | None) -> None:
         if before:

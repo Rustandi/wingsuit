@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import io
 import json
+import os
+import subprocess
 import sys
 import threading
 import time
-from multiprocessing.connection import Client
+from multiprocessing.connection import Client, Listener
 from pathlib import Path
 
 import pytest
@@ -61,6 +64,51 @@ def test_without_the_key_nobody_gets_in(serve):
         conn.send_bytes(b"{}")
         conn.recv_bytes()
     assert not seen
+
+
+def test_an_older_command_still_gets_in(serve):
+    serve(lambda request, gone: {"ok": True, "text": request["argv"][0]})
+    with Client(link.address(), "AF_PIPE", authkey=link.key()) as conn:  # as version 0.1.0 calls
+        conn.send_bytes(b'{"argv": ["look"]}')
+        assert json.loads(conn.recv_bytes()) == {"ok": True, "text": "look"}
+
+
+def test_a_command_does_not_trust_a_pipe_without_the_key(home):
+    link.key(create=True)
+    with Listener(link.address(), "AF_PIPE", authkey=b"wrong") as listener:
+        def pretend():
+            with contextlib.suppress(Exception):
+                listener.accept()
+        threading.Thread(target=pretend, daemon=True).start()
+        with pytest.raises((OSError, EOFError)):
+            link.call({"argv": ["type", "something private"]})
+
+
+def test_who_connects_and_says_nothing_keeps_nobody_out(serve, monkeypatch):
+    monkeypatch.setattr(link, "GREETING_S", 0.3)
+    serve(lambda request, gone: {"ok": True, "text": "here"})
+    with link.Pipe(link.address()) as silent:
+        began = time.monotonic()
+        assert link.call({"argv": ["look"]})["text"] == "here"
+        assert time.monotonic() - began < 0.25
+        assert silent.receive().startswith(link.CHALLENGE)
+        with pytest.raises(EOFError):
+            silent.receive()  # and it is let go of after a while
+
+
+@pytest.mark.parametrize("size", [0, 1, link.CHUNK - 40, link.CHUNK, 3 * link.CHUNK + 7])
+def test_an_answer_of_any_size_arrives_whole(serve, size):
+    serve(lambda request, gone: {"text": "x" * size})
+    assert len(link.call({"argv": []})["text"]) == size
+
+
+def test_the_command_loads_little(home):
+    """It is started for every step. Each of these costs the person 10 to 50 ms, every time."""
+    code = ("import sys, wingsuit.cli; print(*sorted({'multiprocessing', 'subprocess', 'shutil', 'pathlib', 'ctypes', 'socket', "
+            "'numpy', 'PIL', 'PySide6', 'comtypes', 'argparse'} & set(sys.modules)))")
+    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True,
+                          env={**os.environ, "PYTHONPATH": str(Path(cli.__file__).parents[1])})
+    assert done.stdout.split() == []
 
 
 def test_the_app_notices_that_a_command_was_stopped(serve):
@@ -128,11 +176,22 @@ def test_the_app_is_started_when_it_is_needed(monkeypatch, serve):
     assert started == [("--quiet",)]
 
 
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
+def test_when_the_app_goes_away_nothing_is_claimed(monkeypatch, serve):
+    def vanish(request, gone):
+        raise SystemExit  # ends the thread without an answer, as when the app is closed
+
+    serve(vanish)
+    code, out = run(monkeypatch, "click", "Send")
+    assert code == 1
+    assert "not known what was done" in out
+
+
 def test_the_app_knows_nothing_of_the_session_that_started_it(monkeypatch):
     monkeypatch.setenv("FREEHAND_SESSION", "x")
     monkeypatch.setenv("FREEHAND_HOME", "y")
     given = []
-    monkeypatch.setattr(cli.subprocess, "Popen", lambda args, **options: given.append(options["env"]))
+    monkeypatch.setattr(subprocess, "Popen", lambda args, **options: given.append(options["env"]))
     cli.start()
     assert "FREEHAND_SESSION" not in given[0]
     assert given[0]["FREEHAND_HOME"] == "y"

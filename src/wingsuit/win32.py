@@ -59,6 +59,12 @@ class MONITORINFOEXW(C.Structure):
                 ("szDevice", W.WCHAR * 32)]
 
 
+class GUITHREADINFO(C.Structure):
+    _fields_ = [("cbSize", W.DWORD), ("flags", W.DWORD), ("hwndActive", W.HWND), ("hwndFocus", W.HWND),
+                ("hwndCapture", W.HWND), ("hwndMenuOwner", W.HWND), ("hwndMoveSize", W.HWND), ("hwndCaret", W.HWND),
+                ("rcCaret", W.RECT)]
+
+
 def declare(lib: Any, name: str, result: Any, *args: Any) -> None:
     fn = getattr(lib, name)
     fn.restype, fn.argtypes = result, list(args)
@@ -67,12 +73,14 @@ def declare(lib: Any, name: str, result: Any, *args: Any) -> None:
 for _name, _result, *_args in (
     ("GetForegroundWindow", W.HWND),
     ("GetWindowTextW", C.c_int, W.HWND, W.LPWSTR, C.c_int),
+    ("GetGUIThreadInfo", W.BOOL, W.DWORD, C.POINTER(GUITHREADINFO)),
     ("GetClassNameW", C.c_int, W.HWND, W.LPWSTR, C.c_int),
     ("GetWindowThreadProcessId", W.DWORD, W.HWND, C.POINTER(W.DWORD)),
     ("GetWindowRect", W.BOOL, W.HWND, C.POINTER(W.RECT)),
     ("IsWindow", W.BOOL, W.HWND),
     ("IsWindowVisible", W.BOOL, W.HWND),
     ("IsIconic", W.BOOL, W.HWND),
+    ("IsHungAppWindow", W.BOOL, W.HWND),
     ("ShowWindow", W.BOOL, W.HWND, C.c_int),
     ("SetForegroundWindow", W.BOOL, W.HWND),
     ("GetAncestor", W.HWND, W.HWND, W.UINT),
@@ -156,6 +164,14 @@ class Window:
     exe: str
     rect: Rect
     minimized: bool
+
+    @property
+    def frozen(self) -> bool:
+        """Its app does not respond, and this is what Windows shows in its place: a picture that takes no input."""
+        return self.cls == GHOST
+
+
+GHOST = "Ghost"  # the class of a stand-in
 
 
 class Monitor(NamedTuple):
@@ -288,10 +304,24 @@ def cloaked(hwnd: int) -> bool:
     return bool(value.value)
 
 
+def stands_for(hwnd: int) -> int:
+    """The window of an app that does not respond, given what Windows shows in its place. Any other window is itself."""
+    known = getattr(user32, "HungWindowFromGhostWindow", None)  # it is in no documentation
+    if known is None or _text(user32.GetClassNameW, hwnd, 256) != GHOST:
+        return hwnd
+    known.restype, known.argtypes = W.HWND, [W.HWND]
+    return known(hwnd) or hwnd
+
+
+def hangs(hwnd: int) -> bool:
+    """Whether its app has not looked at any input for some seconds."""
+    return bool(user32.IsHungAppWindow(stands_for(hwnd)))
+
+
 def window(hwnd: int | None) -> Window | None:
     if not hwnd or not user32.IsWindow(hwnd):
         return None
-    pid = pid_of(hwnd)
+    pid = pid_of(stands_for(hwnd))  # a stand-in belongs to Windows, and what is private goes by the app
     return Window(hwnd, _text(user32.GetWindowTextW, hwnd), _text(user32.GetClassNameW, hwnd, 256), pid, exe_of(pid),
                   frame(hwnd), bool(user32.IsIconic(hwnd)))
 
@@ -304,10 +334,23 @@ def owner(hwnd: int) -> int:
     return user32.GetAncestor(hwnd, GA_ROOTOWNER) or hwnd
 
 
+def shown(hwnd: int) -> bool:
+    """Not whether it can be seen: a minimized window is shown too."""
+    return bool(user32.IsWindowVisible(hwnd))
+
+
 def is_popup(hwnd: int) -> bool:
     """A menu, an open list or the like: a window without a title bar."""
     style = user32.GetWindowLongPtrW(hwnd, -16)
     return bool(style & 0x80000000) and style & 0x00C00000 != 0x00C00000
+
+
+def focus_class(hwnd: int) -> str:
+    """What kind of window has the keyboard in the thread of that one, such as `Edit`."""
+    info, name = GUITHREADINFO(cbSize=C.sizeof(GUITHREADINFO)), C.create_unicode_buffer(256)
+    if user32.GetGUIThreadInfo(user32.GetWindowThreadProcessId(hwnd, None), C.byref(info)) and info.hwndFocus:
+        user32.GetClassNameW(info.hwndFocus, name, 256)
+    return name.value
 
 
 def see_through(hwnd: int) -> bool:
@@ -336,6 +379,8 @@ def windows(untitled: bool = False) -> list[Window]:
 
     user32.EnumWindows(each, 0)
     found = [w for w in map(window, handles) if w and w.pid != os.getpid()]
+    replaced = {stands_for(w.hwnd) for w in found if w.frozen}
+    found = [w for w in found if w.hwnd not in replaced]
     return [w for w in found if (w.title or untitled) and (w.minimized or (w.rect.w > 1 and w.rect.h > 1))
             and w.cls not in ("Progman", "WorkerW")]
 
