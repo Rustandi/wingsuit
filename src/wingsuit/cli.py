@@ -1,13 +1,11 @@
-"""The `wingsuit` command. A model runs it many times a minute, so it loads neither Qt nor anything for pictures."""
+"""The `wingsuit` command. A model runs it many times a minute and waits for it each time, so what only some commands
+need is loaded by those commands."""
 
 from __future__ import annotations
 
 import os
-import shutil
-import subprocess
 import sys
 import time
-from pathlib import Path
 from typing import Any
 
 from wingsuit import __version__, link
@@ -50,6 +48,8 @@ def main() -> int:
 
 
 def guide() -> str:
+    import shutil
+    from pathlib import Path
     text = (Path(__file__).parent / "guide.md").read_text(encoding="utf-8")
     if shutil.which("wingsuit"):
         return text
@@ -67,6 +67,8 @@ def show() -> int:
 
 def start(*args: str) -> None:
     """The app as a process of its own, that lives on when this command and its terminal are gone."""
+    import subprocess
+    from pathlib import Path
     python = Path(sys.executable).with_name("pythonw.exe")
     flags = 0x00000008 | 0x00000200 | 0x01000000  # detached, own group, outside the job of whoever runs this
     command_line = [str(python if python.exists() else sys.executable), "-I", "-m", "wingsuit.app", *args]
@@ -86,10 +88,15 @@ def command(argv: list[str]) -> int:
     session = os.environ.get("FREEHAND_SESSION", "")
     request = {"argv": argv, "session": session}
     try:
-        reply = link.call(request)
-    except FileNotFoundError:
-        start("--quiet")
-        reply = wait_for_app(request)
+        try:
+            reply = link.call(request)
+        except FileNotFoundError:
+            start("--quiet")
+            reply = wait_for_app(request)
+    except (OSError, EOFError) as exc:  # it may have done what was asked, so this must not read like a refusal
+        print(f"Wingsuit closed or could not be reached while this ran ({exc or 'no answer'}), so it is not known what was "
+              "done. Run `wingsuit look` before anything else.")
+        return 1
     if picture := reply.get("picture"):
         print(hand_over(picture, session))
     print(reply["text"])
@@ -111,6 +118,7 @@ def wait_for_app(request: dict[str, Any]) -> dict[str, Any]:
 def hand_over(picture: dict[str, Any], session: str) -> str:
     """Put the picture where the model sees it, and say where that is."""
     failed = ""
+    from pathlib import Path
     if session:
         from wingsuit.transcript import add_picture
         try:

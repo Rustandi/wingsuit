@@ -8,7 +8,7 @@ import threading
 import time
 
 import pytest
-from conftest import SCREEN, TAKE
+from conftest import SCREEN, SHOT, TAKE
 from PIL import Image
 
 from wingsuit import capture, config, win32
@@ -50,6 +50,7 @@ def seen(desk, monkeypatch):
         return image.crop((rect.x, rect.y, rect.right, rect.bottom))
 
     monkeypatch.setattr(capture, "take", TAKE)
+    monkeypatch.setattr(capture, "shot", SHOT)
     monkeypatch.setattr(capture, "grab", grab)
 
     def look(rig, *argv):

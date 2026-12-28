@@ -67,6 +67,9 @@ class Settings(QDialog):
         self.model.lineEdit().setPlaceholderText("Freehand's own default")
         self.effort = self._choice(form, "Thinking", EFFORTS, settings["effort"])
         self._hint(form, "Less thinking answers faster. A new model or effort starts a new conversation.")
+        self.at_once = self._check(form, "Do simple requests at once", settings["at_once"])
+        self._hint(form, "\u201cScroll down\u201d, \u201cclick Save\u201d or \u201copen Paint\u201d then need no model. It asks before "
+                         "the same things as always.")
         self.idle_resume = self._check(form, "Go on by itself after I touched the mouse or keyboard",
                                        settings["idle_resume"])
         self._hint(form, "Pause and Take over always wait until you press Resume.")
@@ -178,6 +181,7 @@ class Settings(QDialog):
             **scope,
             "shortcut": shortcut, "mode": self.mode.currentData(), "pace": self.pace.currentData(),
             "model": self.model.currentText().strip(), "effort": self.effort.currentData(),
+            "at_once": self.at_once.isChecked(),
             "idle_resume": self.idle_resume.isChecked(), "speak": self.speak.isChecked(),
             "recordable": self.recordable.isChecked(), "voice_model": self.voice_model.currentData(),
             "microphone": self.microphone.currentData(), "instructions": self.instructions.toPlainText().strip(),

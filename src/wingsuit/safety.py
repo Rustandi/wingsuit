@@ -52,6 +52,11 @@ def risky_label(name: str, around: Iterable[str] = ()) -> bool:
     return bool(_GENERIC.match(name) and any(_CONSEQUENCE.search(text) for text in around))
 
 
+def generic(name: str) -> bool:
+    """A button that only says Yes or OK, so that what it does is in the question."""
+    return bool(_GENERIC.match(name.strip()))
+
+
 def kind(label: str) -> str:
     """What sort of thing it says it does: a key of _KINDS, or "other"."""
     return next((name for name, words in _KINDS.items() if words.match(label.strip())), "other")

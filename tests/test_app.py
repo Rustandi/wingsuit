@@ -38,10 +38,14 @@ class FakeFreehand:
         self.may_start.set()
         self.idle.set()
         self.error = ""
+        self.connected, self.differs, self.failure = 0, "", None
         FakeFreehand.made.append(self)
 
-    def start(self, first, model="", effort=""):
-        self.started.append((first, model, effort))
+    def connect(self):
+        self.connected += 1
+
+    def begin(self, about, ready, model="", effort=""):
+        self.started.append((about, model, effort))
         self.may_start.wait(5)
         if self.error:
             raise FreehandError(self.error)
@@ -49,6 +53,8 @@ class FakeFreehand:
         return self.session
 
     def send(self, text, jpegs=None):
+        if self.failure:
+            raise self.failure
         started = self.idle.is_set()
         self.idle.clear()
         self.sent.append((text, jpegs))
@@ -57,6 +63,9 @@ class FakeFreehand:
     def interrupt(self):
         self.interrupted += 1
         self.idle.set()
+
+    def unlike(self, state):
+        return self.differs
 
     def name(self, title):
         self.title = title
@@ -78,12 +87,16 @@ class FakeEngine:
         self.halt = self.handoff.halt
         self.pause, self.take_over, self.give_back = self.handoff.pause, self.handoff.take, self.handoff.give_back
         self.hands = type("Hands", (), {})()
-        self.commands = []
+        self.commands, self.at_once, self.answers, self.exe, self.slow = [], [], [], "", 0.0
         self.stops, self.resumed, self.told, self.pardoned = 0, 0, 0, 0
         self.leases = Leases(lambda process: True, lambda owner, why: None)
         self.command = threading.local()
 
-    def run(self, argv, session="", gone=None):
+    def run(self, argv, session="", gone=None, at_once=False):
+        if at_once:
+            self.at_once.append((argv, session))
+            time.sleep(self.slow)
+            return self.answers.pop(0) if self.answers else Reply(f"Did {argv[0]}.")
         self.commands.append((argv, getattr(session, "id", session)))
         self.caller = session
         return Reply("the list", Picture(b"jpeg", (10, 10), Rect(0, 0, 10, 10)) if "--picture" in argv else None)
@@ -108,6 +121,9 @@ class FakeEngine:
 
     def note_front(self): ...
 
+    def program(self):
+        return self.exe
+
     def target(self):
         return "New parcel"
 
@@ -117,7 +133,7 @@ class FakeEngine:
 
 class FakeEar:
     def __init__(self, on_level):
-        self.words, self.on, self.starts, self.writes = "open paint", False, 0, 0
+        self.words, self.on, self.starts, self.writes = "tidy my notes up", False, 0, 0
         self.may_start, self.may_write = threading.Event(), threading.Event()
         self.may_start.set()
         self.may_write.set()
@@ -211,6 +227,184 @@ def test_a_message_goes_out_with_what_is_on_the_screen(app):
     assert app.engine.commands == [(["look", "--picture"], "s1")]
     assert "# Wingsuit" in app.freehand.started[0][0]
     until(lambda: getattr(app.freehand, "title", "") == "Wingsuit: Save this")
+
+
+# ---- without a model ---------------------------------------------------------------------------------------------------------
+def test_what_is_said_is_done_at_once_too(app):
+    app.ear.words = "Scroll down."
+    app.listen()
+    until(lambda: app.ear.on)
+    app.write_down()
+    until(lambda: app.engine.at_once)
+    assert not app.freehand.started
+
+
+def test_a_plain_request_is_done_without_a_model(app):
+    app.open()
+    app.send("scroll down")
+    until(lambda: not app.busy)
+    assert [argv[0] for argv, _ in app.engine.at_once] == ["scroll"]
+    assert app.bar.state == "done" and app.bar.reply_box.toPlainText() == "Did scroll."
+    assert not app.freehand.started and not app.freehand.sent
+
+
+def test_the_model_is_told_once_what_was_done_without_it(app):
+    app.send("scroll down")
+    until(lambda: not app.busy)
+    app.send("what does this say?")
+    until(lambda: app.freehand.sent)
+    assert app.freehand.sent[0][0].startswith('what does this say?\n\n<done_before>')
+    assert '- "scroll down": Did scroll.' in app.freehand.sent[0][0]
+    app.freehand.idle.set()
+    app.freehand.says({"type": "user"}, {"type": "idle"})
+    until(lambda: not app.busy)
+    app.send("and what else?")
+    until(lambda: len(app.freehand.sent) == 2)
+    assert "done_before" not in app.freehand.sent[1][0]
+
+
+def test_what_is_not_clear_goes_to_the_model_as_it_was_written(app):
+    app.engine.answers = [Reply("Nothing called so.", ok=False, reason="unclear")]
+    app.send("Click Save")
+    until(lambda: app.freehand.sent)
+    assert app.freehand.sent[0][0].startswith("Click Save\n\n<screen>")
+    assert app.busy
+
+
+def test_a_no_is_not_taken_to_the_model(app):
+    app.open()
+    app.engine.answers = [Reply("The person said no. Stop and ask.", ok=False, reason="declined")]
+    app.send("press enter")
+    until(lambda: not app.busy)
+    assert app.bar.reply_box.toPlainText() == "It was not done." and not app.freehand.started
+
+
+def test_again_repeats_only_what_was_just_done_there(app):
+    for words in ("scroll down", "again"):
+        app.send(words)
+        until(lambda: not app.busy)
+    assert len(app.engine.at_once) == 2 and app.engine.at_once[0] == app.engine.at_once[1]
+    app.engine.last_front = 77  # the person went elsewhere
+    app.send("again")
+    until(lambda: app.freehand.sent)
+    assert len(app.engine.at_once) == 2
+
+
+@pytest.mark.parametrize("change", [{"at_once": False}, {"mode": "show"}, {"scope": "none"}])
+def test_the_model_gets_everything_when_the_person_wants_that(app, change):
+    app.settings.update(change)
+    app.send("scroll down")
+    until(lambda: app.freehand.sent)
+    assert not app.engine.at_once
+
+
+def test_while_the_model_works_everything_goes_to_it(app):
+    app.send("Write a letter")
+    until(lambda: app.freehand.sent)
+    app.send("scroll down")
+    until(lambda: len(app.freehand.sent) == 2)
+    assert not app.engine.at_once
+
+
+def test_what_follows_something_at_once_is_a_task_of_its_own(app):
+    app.open()
+    app.engine.slow = 0.3
+    app.freehand.may_start.clear()
+    app.send("open Paint")
+    app.send("then draw a house in it")
+    until(lambda: app.freehand.started)
+    rest(0.3)
+    assert app.busy and app.bar.state != "done"  # the house is still to be drawn, and Stop must work until then
+    app.freehand.may_start.set()
+    until(lambda: app.freehand.sent)
+    text = app.freehand.sent[0][0]
+    assert "<screen>" in text and '- "open Paint": Did open.' in text
+
+
+def test_what_did_not_work_is_said_although_the_next_one_did(app):
+    app.open()
+    app.engine.slow, app.engine.answers = 0.2, [Reply('"Save" is disabled.', ok=False), Reply("Scrolled down.")]
+    app.send("click Save")
+    app.send("scroll down")
+    until(lambda: not app.busy)
+    assert app.bar.reply_box.toPlainText().split("\n") == ['"Save" is disabled.', "Scrolled down."] and app.bar.state != "done"
+    app.engine.slow = 0
+    app.send("scroll up")
+    until(lambda: not app.busy)
+    assert app.bar.reply_box.toPlainText() == "Did scroll." and app.bar.state == "done"
+
+
+def test_what_did_not_work_is_not_said_again_later(app):
+    app.open()
+    app.engine.slow, app.engine.answers = 0.2, [Reply('"Save" is disabled.', ok=False)]
+    app.send("click Save")
+    app.send("then draw a house")
+    until(lambda: app.freehand.sent)
+    assert not app.missed and '- "click Save": failed.' in app.freehand.sent[0][0]
+
+
+def test_what_is_unclear_does_not_overtake_what_was_written_after_it(app):
+    app.engine.slow, app.engine.answers = 0.2, [Reply("Nothing called so.", ok=False, reason="unclear")]
+    app.send("click Publsh")
+    app.send("no wait, leave it")
+    until(lambda: len(app.freehand.sent) == 2)
+    assert [text.split("\n")[0] for text, _ in app.freehand.sent] == ["click Publsh", "no wait, leave it"]
+    assert "<screen>" not in app.freehand.sent[1][0]  # it reaches the turn that the first one began
+
+
+def test_something_at_once_after_something_unclear_goes_to_the_model_too(app):
+    app.engine.slow, app.engine.answers = 0.2, [Reply("Nothing called so.", ok=False, reason="unclear")]
+    app.send("click Publsh")
+    app.send("scroll down")
+    until(lambda: len(app.freehand.sent) == 2)
+    assert len(app.engine.at_once) == 1 and app.freehand.sent[1][0] == "scroll down"
+
+
+def test_two_at_once_end_together(app):
+    app.open()
+    app.engine.slow = 0.25
+    app.send("scroll down")
+    app.send("scroll up")
+    until(lambda: len(app.engine.at_once) == 2)
+    rest(0.05)
+    assert app.busy
+    until(lambda: not app.busy)
+    assert app.bar.state == "done"
+
+
+@pytest.mark.parametrize("change", [{"scope": "none"}, {"private": ["vault"]}])
+def test_what_came_of_it_is_not_told_when_that_may_not_be_seen_any_more(app, change):
+    app.engine.answers = [Reply('"Payslip - Vault" is in front now.')]
+    app.send("switch to Spotify")
+    until(lambda: not app.busy)
+    app.settings.update(change)
+    app.send("what is the capital of France?")
+    until(lambda: app.freehand.sent)
+    assert "Payslip" not in app.freehand.sent[0][0] and "switch to Spotify" in app.freehand.sent[0][0]
+
+
+def test_a_failure_is_not_told_as_done(app):
+    app.engine.answers = [Reply("The person said no.", ok=False, reason="declined")]
+    app.send("press enter")
+    until(lambda: not app.busy)
+    app.send("what now?")
+    until(lambda: app.freehand.sent)
+    assert '- "press enter": failed. The person said no.' in app.freehand.sent[0][0]
+
+
+def test_copy_in_a_terminal_goes_to_the_model(app):
+    app.engine.exe = "windowsterminal.exe"
+    app.send("copy")
+    until(lambda: app.freehand.sent)
+    assert not app.engine.at_once
+
+
+def test_a_stop_before_it_begins_is_respected(app):
+    app.post.submit(time.sleep, 0.2)
+    app.send("scroll down")
+    app.stop()
+    rest(0.4)
+    assert not app.engine.at_once
 
 
 def test_the_answer_appears_and_the_bar_comes_to_rest(app):
@@ -421,7 +615,7 @@ def test_holding_the_shortcut_talks_and_letting_go_sends(app):
     until(lambda: app.listening)
     app.hotkey.emit(False)
     until(lambda: app.freehand.sent)
-    assert app.freehand.sent[0][0].startswith("open paint")
+    assert app.freehand.sent[0][0].startswith("tidy my notes up")
 
 
 def test_an_open_bar_shows_that_it_listens(app):
@@ -624,7 +818,7 @@ def test_a_failure_from_before_a_stop_is_not_shown(app):
     app.send("One")
     stops = app.engine.stops
     app.stop()
-    app.failed.emit(stops, "One", "Freehand is gone")
+    app.failed.emit(stops, "One", "Freehand is gone", False)
     rest()
     assert app.bar.doing.text().startswith("Stopped")
     assert not app.bar.field.toPlainText()
@@ -780,6 +974,8 @@ def test_another_model_starts_another_conversation(app):
     assert app.freehand is first
     app.change({**app.settings, "model": "claude-haiku-5-5"})
     assert app.freehand is not first
+    assert not app.freehand.started  # nothing is made until there is a message
+    app.send("go on")
     until(lambda: app.freehand.started)
     assert app.freehand.started[0][1:] == ("claude-haiku-5-5", "low")
 
@@ -1259,3 +1455,60 @@ def test_labels_know_where_the_bar_is(app):
     app.bar.open(focus=False)
     app.bar.hwnd = 0
     assert app.overlay.bar == app.bar.outline
+
+
+def test_opening_the_bar_only_looks_for_the_service(app):
+    app.open()
+    until(lambda: app.freehand.connected)
+    rest()
+    assert not app.freehand.started
+    assert not app.freehand.sent
+
+
+def test_the_first_message_makes_one_conversation_for_all_of_them(app):
+    app.send("one")
+    app.send("two")
+    until(lambda: len(app.freehand.sent) == 2)
+    assert len(app.freehand.started) == 1
+
+
+def test_a_message_that_may_have_arrived_is_not_said_to_be_unsent(app):
+    app.freehand.failure = FreehandError("The connection was lost.", uncertain=True)
+    app.send("delete the draft")
+    until(lambda: "may not have arrived" in app.bar.doing.text())
+    assert "not sent again by itself" in app.bar.reply_box.toPlainText()
+    assert not app.freehand.sent
+
+
+def test_a_title_that_could_not_be_set_does_not_unsend_the_message(app):
+    def refuse(title):
+        raise FreehandError("no")
+
+    app.freehand.name = refuse
+    app.send("save it")
+    until(lambda: app.freehand.sent)
+    rest()
+    assert app.busy
+
+
+def test_another_model_than_was_asked_is_told(app):
+    app.send("save it")
+    until(lambda: app.freehand.sent)
+    app.freehand.differs = "Note: another model."
+    app.freehand.says({"type": "user"}, {"type": "text", "delta": "Saved."}, {"type": "idle"})
+    rest()
+    assert app.answer_so_far == "Saved.\n\nNote: another model."
+
+
+@pytest.mark.parametrize("uncertain", [True, False])
+def test_a_turn_that_still_runs_after_a_failed_message_can_be_stopped(app, uncertain):
+    app.send("one")
+    until(lambda: app.freehand.sent)
+    app.freehand.says({"type": "user"})
+    rest()
+    app.freehand.failure = FreehandError("The connection was lost.", uncertain=uncertain)
+    app.send("two")
+    until(lambda: "not" in app.bar.doing.text())
+    assert app.busy
+    app.stop()
+    until(lambda: app.freehand.interrupted)

@@ -27,6 +27,7 @@ To update, run `wingsuit quit`, `uv tool upgrade wingsuit` and `wingsuit setup`.
 | Hold it and talk | it listens. Let go to send. |
 | "Where do I …?" | it points, and waits for your click on that very thing. The drawing hides while something else is in front of it, and goes when the thing goes |
 | "Do …" | it does it for you |
+| "Scroll down", "click Save", "open Paint", "press Ctrl+S" | it does that at once, without a model. This works for short, plain requests in English and some in Indonesian; anything else goes to your model. You can turn it off in Settings |
 | Write or talk while it works | it finishes the action it is at, then follows the new message |
 | Use the mouse or keyboard | it waits, and goes on about a second after you stop. In Settings you can make it wait for **Resume** instead |
 | **Pause** | nothing is clicked or typed until you press **Resume**, however long that takes. The task keeps its place |
@@ -66,6 +67,11 @@ and is back in its place the next time it opens.
 
 Model, effort, mouse speed, voice and your own instructions are in Settings.
 
+Wingsuit gives your model short notes about some apps, such as the keys of DaVinci Resolve, Premiere, Blender, Photoshop,
+Excel and Gmail. For your own, put a Markdown file in `%LOCALAPPDATA%\Wingsuit\notes` whose first line names the program or
+the web page, for example `for: resolve.exe` or `for: Jira`. The keys in the built-in notes are the programs' defaults; those
+of Resolve were checked against its manual, the others were not.
+
 After `wingsuit setup` you can also ask in any Freehand conversation, in the terminal or its window: "open Paint and draw
 a house". The bar then appears, so that you see what happens and can stop it.
 
@@ -85,8 +91,9 @@ you press **Allow again**, or after it has run no Wingsuit command for a minute.
 
 ## Compared with Skydive and Freefall
 
-As of 23 December 2026, from OpenAI's documentation and the source code of
-[Freefall](https://github.com/walidboulanouar/freefall) 0.3.0.
+As of 28 December 2026, from OpenAI's documentation and the source code of
+[Freefall](https://github.com/walidboulanouar/freefall) 0.3.1 with its changes until 27 December. Wingsuit was inspired by
+Freefall, which is for general use; Wingsuit is made for Freehand.
 
 | | Skydive | Freefall on Windows | Wingsuit |
 |---|---|---|---|
@@ -95,19 +102,24 @@ As of 23 December 2026, from OpenAI's documentation and the source code of
 | Voice | yes | not its app; its command line does | yes, written down on your PC |
 | Starts while you still talk, and sees the screen as live video | **yes** | no | no. It starts when you let go of the shortcut, and looks when you write and after each action |
 | New instructions while it works | yes | no | yes |
-| Esc twice stops it, and it asks before it sends, pays or deletes | yes | yes | yes |
+| Does plain requests without a model | not known | yes | yes |
+| Esc twice stops it, and it asks before it sends, pays or deletes | yes | its Windows program refuses instead of asking; its command line asks in the terminal | yes |
 | Model | OpenAI's | any | any that Freehand has |
-| Needs | ChatGPT Pro or Business Premium | an API key, Codex, or a model on your PC | Freehand |
-| Works from Freehand | no | it can only plan | **yes** |
+| Needs | ChatGPT Pro or Business Premium, on a Mac or, since 18 December, on Windows | an API key, Codex, or a model on your PC | Freehand |
+| Works from Freehand | no | through its command line, by pixels; its MCP server only plans while no app of its own is connected | **yes** |
 | Mac | yes | **yes: its Mac app does nearly all of this, live mode included** | no |
 
 ## What leaves your PC
 
-- With each message, unless it sees nothing: the names, text and values of the controls in the active window,
+- With each message that goes to your model, unless it sees nothing: the names, text and values of the controls in the active window,
   and a picture of that window unless you chose **Controls only**. They go to the provider of your model, and stay in Freehand's session like everything else it
   does. The titles of your other windows go there when it asks for the list of windows.
 - Pictures are on from the start, and the bar says so once. If you had turned them off in version 0.1.0 they stay off, and
   they are off when your settings file is damaged. Your list of private apps stays as it is.
+- In apps that draw their own controls, such as video editors, Wingsuit reads the text in the picture of the window with
+  Windows' own text recognition, on your PC. What it read goes to your model like the names of controls. It never does so
+  with **Controls only**, and what is black in pictures is not read either.
+- What Wingsuit did at once, without a model, is told to your model with your next message.
 - Your voice does not. A speech model writes it down on your PC; it is downloaded once, about 480 MB.
 - Password fields are never read or filled in, and are black in pictures. When an app does not say whether it has any,
   there is no picture of it. Windows of password managers are black as well, are not named in lists, and Wingsuit does not
@@ -115,12 +127,15 @@ As of 23 December 2026, from OpenAI's documentation and the source code of
 
 ## Limits
 
-- It is slower than Skydive. Each step takes the model about 1 to 4 seconds, and the first one after you stopped it or
-  wrote something in between takes 7 to 10.
-- Its conversations are not in Freehand's sidebar. **See every step in Freehand** in the bar's **⋯** menu opens the
-  current one in Freehand's window.
-- A new conversation begins with one short call to your model before you have said anything, so that your first message is
-  answered sooner.
+- It is slower than Skydive, which watches live video and acts while it still thinks. Here each turn of your model takes 1
+  to 4 seconds, or more with a slow one, and that is nearly all of the time. So Wingsuit does several steps in one turn
+  where the model can foresee them, and `wingsuit status --times` shows what its own part took.
+- A conversation is made with your first message. When Freehand would use another model or effort than you chose in
+  Wingsuit's Settings, it has to start the conversation another way. That costs one short extra call to your model with the
+  first message, and such a conversation is not in Freehand's sidebar. Wingsuit starts with the effort "low" and Freehand
+  with "high", so this is the usual case until you make them the same, or until your Freehand takes both for one
+  conversation. **See every step in Freehand** in the bar's **⋯** menu
+  opens the current one. Your first message shows in Freehand's window with Wingsuit's guide in front of it.
 - Asking first goes by the names of buttons and keys. It is a seat belt, not a lock: a button with an unusual name gets
   through.
 - Windows does not let it control programs that run as administrator.
@@ -142,7 +157,9 @@ As of 23 December 2026, from OpenAI's documentation and the source code of
 - It uses the same mouse pointer and keyboard as you, so you take turns. While you work without a break it waits, and after
   90 seconds it gives up. When you go to another app or field, it stops instead of clicking or typing there.
 - Stop cannot take back a click or key that Windows already has, or what an app does because of it.
-- In a program that does not tell Windows about its controls, such as a game, it can only go by the picture.
+- In a program that does not tell Windows about its controls, such as a game or a video editor, it goes by the text it can
+  read in the picture, and by the picture itself. Icons, sliders and clips on a timeline have no name there. Text can be
+  misread, and Windows needs a language with text recognition for this.
 - It has been tried on one PC, with Windows 11 and one screen at 100 %.
 
 ## How it works

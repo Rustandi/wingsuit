@@ -12,6 +12,7 @@ from concurrent.futures import TimeoutError as Late
 from dataclasses import dataclass, field
 from typing import Any
 
+from wingsuit import win32
 from wingsuit.win32 import Rect
 
 ROLES = {
@@ -46,18 +47,23 @@ class Control:
     focused: bool = False
     active: bool = True  # something to press or type into, not only text
     ident: str = ""
+    row: Any = field(repr=False, compare=False, default=None)  # sight.Row, for what is only drawn
     n: int = 0
 
-    def line(self) -> str:
+    def line(self, focus: bool = True) -> str:
+        """As the model reads it. Without *focus* it is the same whether or not the control has the keyboard."""
         label = f'"{self.name}"' if self.name else f"(no name, id {self.ident})" if self.ident else "(no name)"
         text = f"{self.n} {self.role} {label}"
         if self.password:
             text += " (password: not shown)"
         elif self.value and self.value != self.name:
             text += f' = "{shorten(self.value, 90)}"'
-        states = [*self.states, *(["focused"] if self.focused else []), *([] if self.enabled else ["disabled"]),
+        states = [*self.states, *(["focused"] if self.focused and focus else []), *([] if self.enabled else ["disabled"]),
                   *(["out of view"] if self.offscreen else [])]
         return text + (f" [{', '.join(states)}]" if states else "")
+
+
+VALUE_MAX = 400  # characters: as much of what is in a field is kept with it
 
 
 def shorten(text: str, limit: int = 120) -> str:
@@ -69,6 +75,8 @@ class Reader:
     """All UI Automation calls run on one thread. When an app hangs, that thread is left behind and a new one starts."""
 
     def __init__(self) -> None:
+        self.cut = False  # the last list is not all of it: there was too much, or too little time
+        self.failed: set[int] = set()  # windows of which the last list lacks what their app did not tell, or not in time
         self._start()
 
     def _start(self) -> None:
@@ -134,7 +142,7 @@ class Reader:
         password = bool(el.CachedIsPassword)
         value, states = "", []
         if kind in (50003, 50004, 50030) and not password and self._get(el, "IsValuePatternAvailable"):
-            value = shorten(self._get(el, "ValueValue"), 400)
+            value = shorten(self._get(el, "ValueValue"), VALUE_MAX)
         elif kind in (50012, 50015, 50016) and self._get(el, "IsRangeValuePatternAvailable"):
             value = f"{self._get(el, 'RangeValueValue'):g}"
         if self._get(el, "IsTogglePatternAvailable"):
@@ -157,16 +165,22 @@ class Reader:
                 yield found.GetElement(i)
             return
         except self.Error:
-            pass  # too large to fetch in one go: level by level, for as long as there is time
+            if not win32.answers(hwnd, 0.3):
+                self.failed.add(hwnd)
+                return
+            # It was too large to fetch in one go: level by level, for as long as there is time.
         end, level = time.monotonic() + budget, [top]
-        while level and time.monotonic() < end:
+        while level:
             below = []
             for parent in level:
                 if time.monotonic() > end:
-                    break
+                    self.cut = True
+                    self.failed.add(hwnd)
+                    return
                 try:
                     found = parent.FindAllBuildCache(self.U.TreeScope_Children, condition, self.cache)
                 except self.Error:
+                    self.failed.add(hwnd)
                     continue
                 for i in range(found.Length):
                     below.append(found.GetElement(i))
@@ -179,16 +193,19 @@ class Reader:
 
         def job() -> list[Control]:
             found: list[Control] = []
+            self.cut = False
             for hwnd in hwnds:
+                self.failed.discard(hwnd)
                 try:
                     for el in self._elements(hwnd, self.every if everything else self.shown, 3.0):
                         control = self._control(el, hwnd, everything=False)
                         if control:
                             found.append(control)
                         if len(found) >= limit:
+                            self.cut = True
                             return found
                 except self.Error:
-                    continue  # the window closed meanwhile
+                    self.failed.add(hwnd)  # the window closed meanwhile, or its app does not answer
             return found
 
         return without_echoes(self.call(job, timeout=12.0))
@@ -282,6 +299,22 @@ class Reader:
 
         return "" if control.password else self.call(job)
 
+    def before_caret(self, control: Control, count: int) -> str | None:
+        """The last *count* characters before the place where typing goes on, or None when the app does not say."""
+        def job() -> str | None:
+            try:
+                raw = control.el.GetCurrentPattern(self.U.UIA_TextPatternId)
+                chosen = raw.QueryInterface(self.U.IUIAutomationTextPattern).GetSelection() if raw else None
+                if not chosen or not chosen.Length:
+                    return None
+                part = chosen.GetElement(0)
+                part.MoveEndpointByUnit(0, 0, -count)  # its start, by characters
+                return part.GetText(count + 20)
+            except (self.Error, ValueError, AttributeError):
+                return None
+
+        return None if control.password else self.call(job)
+
     # ---- acting without the mouse -----------------------------------------------------------------------------------
     def _pattern(self, control: Control, name: str) -> Any:
         try:
@@ -290,8 +323,9 @@ class Reader:
         except (self.Error, ValueError):
             return None
 
-    def press(self, control: Control) -> bool:
-        """Press it through the app itself, leaving the mouse alone. False when the control has no such way."""
+    def press(self, control: Control) -> bool | None:
+        """Press it through the app itself, leaving the mouse alone. False when the control has no such way, and None when
+        the app was asked and did not say that it is done: some answer only when the dialog that opened is closed."""
 
         def job() -> bool:
             for name, method in (("Invoke", "Invoke"), ("Toggle", "Toggle"), ("SelectionItem", "Select"),
@@ -305,7 +339,7 @@ class Reader:
         try:
             return self.call(job, timeout=2.0)
         except Unreadable:
-            return True  # some apps answer only when the dialog that the press opened is closed
+            return None
 
     def fill(self, control: Control, text: str) -> bool:
         def job() -> bool:
