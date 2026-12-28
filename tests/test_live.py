@@ -205,10 +205,8 @@ HANGS = """
 import time, tkinter as tk
 root = tk.Tk(); root.title("Freeze trial"); root.geometry("500x300+300+300")
 tk.Entry(root).pack(pady=60)
-def rest(seconds):
-    end = time.monotonic() + seconds
-    while time.monotonic() < end: root.update(); time.sleep(0.02)
-rest(1); time.sleep(9); rest(6)
+root.after(1500, time.sleep, 10); root.after(20000, root.destroy)
+root.mainloop()
 """
 
 
@@ -218,6 +216,8 @@ def test_what_stands_in_for_an_app_that_hangs(live):
     def front(frozen: bool, seconds: float) -> win32.Window:
         end = time.monotonic() + seconds
         while True:
+            if frozen:
+                win32.hangs(real.hwnd)
             w = win32.window(win32.foreground())
             if w and w.title.startswith("Freeze trial") and w.frozen is frozen:
                 return w
@@ -232,11 +232,20 @@ def test_what_stands_in_for_an_app_that_hangs(live):
     try:
         real = front(False, 5)
         assert "does not respond" not in run("look")
+        time.sleep(max(0.0, began + 3 - time.monotonic()))  # it hangs, and nothing but the window itself tells
+        assert not win32.hangs(real.hwnd)
+        # Windows puts something in its place once input has waited for five seconds, and only when somebody asks.
+        win32.user32.SetCursorPos(*real.rect.center)
+        for dx in (3, -3, 3):
+            win32.send(INPUT(type=0, mi=MOUSEINPUT(dx, 0, 0, 1, 0, 0)))
+            time.sleep(0.05)
+        start = time.monotonic()
+        assert "does not respond" in run("look") and time.monotonic() - start < 4
         ghost = front(True, 12)
         assert ghost.exe == real.exe and win32.stands_for(ghost.hwnd) == real.hwnd  # what is private goes by the app
         assert [w.hwnd for w in win32.windows() if "Freeze trial" in w.title] == [ghost.hwnd]
         assert "does not respond" in run("type", "lost") and "does not respond" in run("look")
-        front(False, 8)
+        front(False, 10)
         assert run("type", "kept").startswith("Typed 4 characters")
     finally:
         process.kill()

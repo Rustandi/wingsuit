@@ -50,6 +50,7 @@ APPEARS_S = 3.0  # how long a step of `do` waits for what the step before it was
 HASTY = ("RichEditD2DPT", "Windows.UI.", "Microsoft.UI.")  # the kinds of windows that must be typed into with care
 PLAIN = str.maketrans({**dict.fromkeys("“”„‟", '"'), **dict.fromkeys("‘’‚‛", "'"), **dict.fromkeys("–—−‑", "-"), "…": "..."})
 CHECKED = 400  # characters: how much of what was typed is compared with what is there
+PATIENCE_S = 2.0  # how long an app may be busy before it counts as one that does not respond
 READS_S = 0.6  # some apps say it only a moment after they show it
 EDGE = 8  # pixels: windows side by side overlap a little, by the edges that they are resized with
 LOST = ("cannot be found again: it is gone, or what is around it has changed. If that changes all the time, use X,Y in "
@@ -406,6 +407,7 @@ class Engine:
         self.eyes = eyes or Eyes()
         self.clock = Clock()
         self.last_front = 0
+        self._silent: dict[int, float] = {}  # windows whose apps did not answer just now, and until when that counts
         self.clients: dict[str, Client] = {}
         self.handoff = Handoff()
         self.halt = self.handoff.halt
@@ -697,7 +699,7 @@ class Engine:
     def tell(self, client: Client, w: Window) -> None:
         """This conversation learns that *w* is in front: commands without a number or a point go there."""
         client.home, client.focus, client.told, client.lost = self.home(w), None, time.monotonic(), ""
-        if win32.same_app(win32.foreground(), w.hwnd) and (focus := self.reader.focused()):
+        if win32.same_app(win32.foreground(), w.hwnd) and not self.stuck(w) and (focus := self.reader.focused()):
             client.focus = replace(focus, value="")
 
     def here(self, client: Client, target: str = "") -> None:
@@ -782,9 +784,16 @@ class Engine:
             raise Refused("No window is open. Use `open APP`.")
         return w
 
-    def stuck(self, w: Window) -> bool:
+    def stuck(self, w: Window, patience: float = PATIENCE_S) -> bool:
         """Its app does not respond, so it takes no input and tells nothing, also not where a password shows."""
-        return w.frozen or win32.hangs(w.hwnd)
+        if w.frozen or win32.hangs(w.hwnd) or time.monotonic() < self._silent.get(w.hwnd, 0.0):
+            return True
+        if win32.answers(w.hwnd, patience):
+            return False
+        if len(self._silent) > 50:
+            self._silent.clear()
+        self._silent[w.hwnd] = time.monotonic() + 1  # one command asks several times
+        return True
 
     def refuse_frozen(self, w: Window) -> None:
         if self.stuck(w):
@@ -1336,11 +1345,12 @@ class Engine:
         if hwnd and (target is None or hwnd in private or all(w.hwnd != hwnd for w in stack)):
             raise Refused("That window cannot be shown any more. `look` tells what is there.")
         inside = (set(self.scope(target)) if target else {w.hwnd for w in stack}) - private
-        stuck = {w.hwnd for w in stack if w.hwnd in inside and self.stuck(w)}
+        stuck = {w.hwnd for w in stack if w.hwnd in inside and self.stuck(w, PATIENCE_S if w.hwnd == hwnd else 0.3)}
         for w in stack:
             if w.hwnd in inside - stuck:
                 self.wake(w)
-        secrets = self.reader.passwords([w.hwnd for w in stack if w.hwnd in inside - stuck])
+        answering = [w.hwnd for w in stack if w.hwnd in inside - stuck]
+        secrets = self.reader.passwords(answering) if answering else {}
         if hwnd in stuck:
             raise Refused("The app does not respond at the moment, so it does not say whether it shows a password, and no "
                           "picture was taken. `wait 10`, then try again.")
@@ -2055,7 +2065,7 @@ class Engine:
                 places += [w for h in {*listed, *seen} - {w.hwnd for w in places} if (w := win32.window(h)) and win32.shown(h)]
                 found = {w.hwnd: self.listing(client, w, drawn=False) for w in places}
                 listed |= (says_it := {w.hwnd for w in places if says(text, w.title, found[w.hwnd])})
-                stuck = {w.hwnd for w in places if self.stuck(w)}
+                stuck = {w.hwnd for w in places if self.stuck(w, 0.3)}
                 stuck |= {w.hwnd for w in places if a.gone and w.hwnd in self.reader.failed}
                 there, known, read_as = bool(says_it), not stuck and not any(w.minimized for w in places), ""
                 for w in places:

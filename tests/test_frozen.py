@@ -79,6 +79,21 @@ def test_a_hanging_app_has_not_come_to_rest(rig, desk, editor, monkeypatch):
     assert rig("wait", "--still", "2").ok and asked == [True, False]
 
 
+def test_an_app_that_has_only_just_stopped_answering_is_not_waited_for(rig, desk, editor, monkeypatch):
+    rig("look")
+    desk.busy.add(editor.hwnd)
+
+    def waits(*_):
+        raise AssertionError("this would take until the app answers")
+
+    for name in ("controls", "focused", "passwords", "before_caret", "text"):
+        monkeypatch.setattr(rig.engine.reader, name, waits)
+    for command in (("look",), ("click", "Export"), ("type", "Hello"), ("key", "tab"), ("find", "Export"), ("read",),
+                    ("look", "--picture")):
+        assert "does not respond" in rig(*command).text, command
+    assert desk.typed == ""
+
+
 @pytest.mark.parametrize("command", [("--still", "2"), ("--change",), ("--change", "--in", "100,100,200,100")])
 def test_a_hang_without_a_stand_in_is_no_rest_either(rig, desk, editor, monkeypatch, command):
     rig("look", "--picture")

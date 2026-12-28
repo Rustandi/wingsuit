@@ -12,6 +12,7 @@ from concurrent.futures import TimeoutError as Late
 from dataclasses import dataclass, field
 from typing import Any
 
+from wingsuit import win32
 from wingsuit.win32 import Rect
 
 ROLES = {
@@ -164,7 +165,10 @@ class Reader:
                 yield found.GetElement(i)
             return
         except self.Error:
-            pass  # too large to fetch in one go: level by level, for as long as there is time
+            if not win32.answers(hwnd, 0.3):
+                self.failed.add(hwnd)
+                return
+            # It was too large to fetch in one go: level by level, for as long as there is time.
         end, level = time.monotonic() + budget, [top]
         while level:
             below = []

@@ -81,6 +81,7 @@ for _name, _result, *_args in (
     ("IsWindowVisible", W.BOOL, W.HWND),
     ("IsIconic", W.BOOL, W.HWND),
     ("IsHungAppWindow", W.BOOL, W.HWND),
+    ("SendMessageTimeoutW", C.c_ssize_t, W.HWND, W.UINT, C.c_size_t, C.c_ssize_t, W.UINT, W.UINT, C.POINTER(C.c_size_t)),
     ("ShowWindow", W.BOOL, W.HWND, C.c_int),
     ("SetForegroundWindow", W.BOOL, W.HWND),
     ("GetAncestor", W.HWND, W.HWND, W.UINT),
@@ -172,6 +173,7 @@ class Window:
 
 
 GHOST = "Ghost"  # the class of a stand-in
+SMTO_ABORTIFHUNG, ERROR_TIMEOUT = 0x0002, 1460
 
 
 class Monitor(NamedTuple):
@@ -314,8 +316,18 @@ def stands_for(hwnd: int) -> int:
 
 
 def hangs(hwnd: int) -> bool:
-    """Whether its app has not looked at any input for some seconds."""
+    """Whether its app has left input waiting for five seconds. Windows only finds out when it is asked, as here, and then
+    puts a stand-in in its place."""
     return bool(user32.IsHungAppWindow(stands_for(hwnd)))
+
+
+def answers(hwnd: int, seconds: float) -> bool:
+    """Whether its app looks at its messages within that time. This tells long before `hangs`, and until then everything
+    that is asked of the app takes as long as it may."""
+    C.set_last_error(0)
+    if user32.SendMessageTimeoutW(hwnd, 0, 0, 0, SMTO_ABORTIFHUNG, round(seconds * 1000), C.byref(C.c_size_t())):
+        return True
+    return C.get_last_error() not in (0, ERROR_TIMEOUT)  # it is closed, or takes no messages from us at all
 
 
 def window(hwnd: int | None) -> Window | None:

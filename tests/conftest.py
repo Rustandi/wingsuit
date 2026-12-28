@@ -39,6 +39,7 @@ class Desk:
         self.log: list[tuple[Any, ...]] = []  # what the hands did
         self.real: dict[int, int] = {}  # by stand-in: the window that does not respond
         self.hung: set[int] = set()  # windows that do not respond and have no stand-in yet
+        self.busy: set[int] = set()  # windows that do not respond, which Windows has not noticed yet
         self.typed = ""
         self.shows: Callable[[str], str] | None = None  # what a field makes of what is typed, in an app that tells
         self.kind = "Edit"  # of window that has the keyboard
@@ -364,6 +365,7 @@ def desk(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Desk:
         "owner": lambda h: d.owners.get(h, h),
         "stands_for": lambda h: d.real.get(h, h),
         "hangs": lambda h: h in d.real or h in d.real.values() or h in d.hung,
+        "answers": lambda h, seconds: h not in d.busy,
         "is_popup": lambda h: h in d.popups,
         "focus_class": lambda h: d.kind,
         "shown": lambda h: d.find(h) is not None and h not in d.hidden,
